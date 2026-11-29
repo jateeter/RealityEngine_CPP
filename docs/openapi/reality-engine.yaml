@@ -17,11 +17,10 @@ info:
     Every metric line carries `runtime="cpp"`.
 
 
-    **The instance clock (RealityEngine_CI#600).** Every request may present
-    `RE-Clock: instance=<uuid>; lamport=<n>` and is a receive (`max(local, received) + 1`);
-    every response is a send and carries `RE-Clock`. A malformed or repeated header is
-    refused with 400 `{"error": "malformed RE-Clock header"}` (`MalformedClock`), still a
-    receive. See RealityEngine_CI SURFACE_SPEC.md "The instance clock".'
+    **The instance clock (RealityEngine_CI#600).** Every request may present `RE-Clock: instance=<uuid>; lamport=<n>` and
+    is a receive (`max(local, received) + 1`); every response is a send and carries `RE-Clock`. A malformed or repeated header
+    is refused with 400 `{"error": "malformed RE-Clock header"}` (`MalformedClock`), still a receive. See RealityEngine_CI
+    SURFACE_SPEC.md "The instance clock".'
   x-generated-from: RealityEngine_CI/SURFACE_SPEC.md
 servers:
 - url: http://localhost:5301
@@ -664,7 +663,7 @@ paths:
     get:
       tags:
       - Engine
-      summary: 'The instance clock {instance, lamport, commit, step, headers} at the newest committed step'
+      summary: The instance clock {instance, lamport, commit, step, headers} at the newest committed step
       responses:
         '200':
           description: Success
@@ -704,14 +703,18 @@ paths:
     get:
       tags:
       - Engine
-      summary: 'Stored K-lines (re-kline/1), oldest first by close.commit; a page holds whole commits (RealityEngine_CI#603)'
+      summary: Stored K-lines (re-kline/1), oldest first by close.commit; a page holds whole commits (RealityEngine_CI#603)
       parameters:
       - name: outcome
         in: query
         required: false
         schema:
           type: string
-          enum: [completed, abandoned, subsumed, interrupted]
+          enum:
+          - completed
+          - abandoned
+          - subsumed
+          - interrupted
       - name: machine
         in: query
         required: false
@@ -768,7 +771,7 @@ paths:
     get:
       tags:
       - Engine
-      summary: 'K-line counts by outcome and machine; segments, bytes, budget, warnings'
+      summary: K-line counts by outcome and machine; segments, bytes, budget, warnings
       responses:
         '200':
           description: Success
@@ -783,14 +786,14 @@ paths:
     get:
       tags:
       - Engine
-      summary: 'One stored K-line (re-kline/1), its sustain folded in'
+      summary: One stored K-line (re-kline/1), its sustain folded in
       parameters:
       - name: id
         in: path
         required: true
         schema:
           type: string
-        description: '<instance>:<lamport at open>'
+        description: <instance>:<lamport at open>
       responses:
         '200':
           description: Success
@@ -803,11 +806,44 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
       operationId: get_api_klines_id
+  /api/klines/export:
+    post:
+      tags:
+      - Engine
+      summary: A re-kline-bundle/1 as JSON Lines (header, then the records as stored); marks the covered segments exported
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                outcome:
+                  type: array
+                  items:
+                    type: string
+                since:
+                  type: integer
+                  minimum: 0
+                machines:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: JSON Lines; sha256 in the header covers every line after it
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+        '500':
+          $ref: '#/components/responses/InternalError'
+      operationId: post_api_klines_export
   /api/runtime/snapshot:
     post:
       tags:
       - Engine
-      summary: 'Capture a re-snapshot/1 over retained steps (RealityEngine_CI#287); stored under its digest'
+      summary: Capture a re-snapshot/1 over retained steps (RealityEngine_CI#287); stored under its digest
       requestBody:
         required: false
         content:
@@ -818,7 +854,8 @@ paths:
                 scope:
                   oneOf:
                   - type: string
-                    enum: [corpus]
+                    enum:
+                    - corpus
                   - type: array
                     items:
                       type: string
@@ -848,11 +885,12 @@ paths:
           description: Malformed scope or span
         '503':
           description: Snapshots are disabled (RE_SNAPSHOT_STORE=off)
+      operationId: post_api_runtime_snapshot
   /api/runtime/snapshots:
     get:
       tags:
       - Engine
-      summary: 'Stored snapshots {id, digest, scope, span, machines}, oldest first by clocks.to.lamport'
+      summary: Stored snapshots {id, digest, scope, span, machines}, oldest first by clocks.to.lamport
       responses:
         '200':
           description: '{snapshots: [...]}'
@@ -862,6 +900,7 @@ paths:
                 type: object
         '503':
           description: Snapshots are disabled, or the store is unavailable (Qdrant unreachable or refusing)
+      operationId: get_api_runtime_snapshots
   /api/runtime/snapshot/{id}:
     get:
       tags:
@@ -873,7 +912,7 @@ paths:
         required: true
         schema:
           type: string
-          pattern: '^[0-9a-f]+$'
+          pattern: ^[0-9a-f]+$
       responses:
         '200':
           description: The re-snapshot/1 body
@@ -885,6 +924,7 @@ paths:
           description: No snapshot with that id
         '503':
           description: Snapshots are disabled, or the store is unavailable (Qdrant unreachable or refusing)
+      operationId: get_api_runtime_snapshot_id
     delete:
       tags:
       - Engine
@@ -895,7 +935,7 @@ paths:
         required: true
         schema:
           type: string
-          pattern: '^[0-9a-f]+$'
+          pattern: ^[0-9a-f]+$
       responses:
         '200':
           description: '{deleted: id}'
@@ -907,42 +947,13 @@ paths:
           description: No snapshot with that id
         '503':
           description: Snapshots are disabled, or the store is unavailable (Qdrant unreachable or refusing)
-  /api/runtime/restore:
-    post:
-      tags:
-      - Engine
-      summary: 'Re-establish a snapshot ({id} or {snapshot}): controls, overrides, activeAfter; for a corpus scope the history and step count'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                id:
-                  type: string
-                snapshot:
-                  type: object
-      responses:
-        '200':
-          description: '{digest, step}'
-          content:
-            application/json:
-              schema:
-                type: object
-        '404':
-          description: No snapshot with that id
-        '409':
-          description: Corpus mismatch, naming both fingerprints
-        '422':
-          description: Malformed body, unknown format, or a digest that does not match the body
-        '503':
-          description: Snapshots are disabled, or the store is unavailable (Qdrant unreachable or refusing)
+      operationId: delete_api_runtime_snapshot_id
   /api/runtime/snapshots/nearest:
     post:
       tags:
       - Engine
-      summary: 'The stored snapshots whose state (the ISRE at span.to) is most like isre: sparse dot product, above 0, highest first, then id (RealityEngine_CI#900)'
+      summary: 'The stored snapshots whose state (the ISRE at span.to) is most like isre: sparse dot product, above 0, highest
+        first, then id (RealityEngine_CI#900)'
       requestBody:
         required: true
         content:
@@ -982,39 +993,40 @@ paths:
           description: A missing or malformed isre, or a limit outside 1 to 100
         '503':
           description: Snapshots are disabled, or the store is unavailable (Qdrant unreachable or refusing)
-  /api/klines/export:
+      operationId: post_api_runtime_snapshots_nearest
+  /api/runtime/restore:
     post:
       tags:
       - Engine
-      summary: 'A re-kline-bundle/1 as JSON Lines (header, then the records as stored); marks the covered segments exported'
+      summary: 'Re-establish a snapshot ({id} or {snapshot}): controls, overrides, activeAfter; for a corpus scope the history
+        and step count'
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
               type: object
               properties:
-                outcome:
-                  type: array
-                  items:
-                    type: string
-                since:
-                  type: integer
-                  minimum: 0
-                machines:
-                  type: array
-                  items:
-                    type: string
+                id:
+                  type: string
+                snapshot:
+                  type: object
       responses:
         '200':
-          description: JSON Lines; sha256 in the header covers every line after it
+          description: '{digest, step}'
           content:
-            application/x-ndjson:
+            application/json:
               schema:
-                type: string
-        '500':
-          $ref: '#/components/responses/InternalError'
-      operationId: post_api_klines_export
+                type: object
+        '404':
+          description: No snapshot with that id
+        '409':
+          description: Corpus mismatch, naming both fingerprints
+        '422':
+          description: Malformed body, unknown format, or a digest that does not match the body
+        '503':
+          description: Snapshots are disabled, or the store is unavailable (Qdrant unreachable or refusing)
+      operationId: post_api_runtime_restore
   /api/engine/process:
     post:
       tags:
@@ -2074,12 +2086,6 @@ paths:
                 type: string
       operationId: get_api_engine_stream
 components:
-  headers:
-    REClock:
-      description: 'The responder''s clock after this response (a send): `instance=<lower-case uuid>; lamport=<n>`, n in [0, 2^53-1].'
-      schema:
-        type: string
-        pattern: '^instance=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s*;\s*lamport=(0|[1-9][0-9]*)$'
   parameters:
     MachineId:
       name: id
@@ -2088,20 +2094,6 @@ components:
       schema:
         type: string
   responses:
-    MalformedClock:
-      description: A malformed or repeated RE-Clock header. Still a receive; the reply carries RE-Clock.
-      headers:
-        RE-Clock:
-          $ref: '#/components/headers/REClock'
-      content:
-        application/json:
-          schema:
-            type: object
-            required: [error]
-            properties:
-              error:
-                type: string
-                enum: ['malformed RE-Clock header']
     NotFound:
       description: Resource not found
       content:
@@ -2114,39 +2106,23 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    MalformedClock:
+      description: A malformed or repeated RE-Clock header. Still a receive; the reply carries RE-Clock.
+      headers:
+        RE-Clock:
+          $ref: '#/components/headers/REClock'
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+            - error
+            properties:
+              error:
+                type: string
+                enum:
+                - malformed RE-Clock header
   schemas:
-    InstanceClock:
-      description: 'The participant''s clock at its newest committed step (RealityEngine_CI#600). `instance`, `lamport` and `commit` are participant facts, left out of cross-runtime comparison; `step` is compared.'
-      type: object
-      required: [instance, lamport, commit, step, headers]
-      properties:
-        instance:
-          type: string
-          format: uuid
-          description: The participant's UUID (INSTANCE_UUID for an RE, PE_INSTANCE_UUID for a PE).
-        lamport:
-          type: integer
-          minimum: 0
-          maximum: 9007199254740991
-          description: The full Lamport clock; ticks on every committed step, send and receive; never resets.
-        commit:
-          type: integer
-          minimum: 0
-          description: Committed steps; never resets. lamport >= commit.
-        step:
-          type: integer
-          minimum: -1
-          description: The step count; resets on reset; -1 before the first step since boot or reset.
-        headers:
-          $ref: '#/components/schemas/ClockHeaderCounts'
-    ClockHeaderCounts:
-      description: Inbound requests since boot that presented a well-formed RE-Clock, none, or one refused with 400.
-      type: object
-      required: [received, missing, rejected]
-      properties:
-        received: {type: integer, minimum: 0}
-        missing: {type: integer, minimum: 0}
-        rejected: {type: integer, minimum: 0}
     Object:
       type: object
       additionalProperties: true
@@ -2381,3 +2357,57 @@ components:
           - rule-with-override
           - rule-only
           - machine-fallback
+    InstanceClock:
+      description: The participant's clock at its newest committed step (RealityEngine_CI#600). `instance`, `lamport` and
+        `commit` are participant facts, left out of cross-runtime comparison; `step` is compared.
+      type: object
+      required:
+      - instance
+      - lamport
+      - commit
+      - step
+      - headers
+      properties:
+        instance:
+          type: string
+          format: uuid
+          description: The participant's UUID (INSTANCE_UUID for an RE, PE_INSTANCE_UUID for a PE).
+        lamport:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: The full Lamport clock; ticks on every committed step, send and receive; never resets.
+        commit:
+          type: integer
+          minimum: 0
+          description: Committed steps; never resets. lamport >= commit.
+        step:
+          type: integer
+          minimum: -1
+          description: The step count; resets on reset; -1 before the first step since boot or reset.
+        headers:
+          $ref: '#/components/schemas/ClockHeaderCounts'
+    ClockHeaderCounts:
+      description: Inbound requests since boot that presented a well-formed RE-Clock, none, or one refused with 400.
+      type: object
+      required:
+      - received
+      - missing
+      - rejected
+      properties:
+        received:
+          type: integer
+          minimum: 0
+        missing:
+          type: integer
+          minimum: 0
+        rejected:
+          type: integer
+          minimum: 0
+  headers:
+    REClock:
+      description: 'The responder''s clock after this response (a send): `instance=<lower-case uuid>; lamport=<n>`, n in [0,
+        2^53-1].'
+      schema:
+        type: string
+        pattern: ^instance=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s*;\s*lamport=(0|[1-9][0-9]*)$
