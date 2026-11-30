@@ -785,7 +785,35 @@ public:
       };
       const std::string asset = query("asset");
       const std::string envelope = query("envelope");
-      if (asset.empty() || envelope.empty()) return http::error_response("asset and envelope are required", 400);
+      // Replica clone (SURFACE_SPEC "Replica clone: no asset, no envelope";
+      // RealityEngine_CI#935): with neither driver the machine is cloned for
+      // another instance, a sandbox replica. Nothing is registered, allocated
+      // or counted here, no cloneable gate applies, and the answer is the
+      // declared form exactly as the corpus fingerprint hashes it.
+      if (asset.empty() && envelope.empty()) {
+        std::shared_lock<std::shared_mutex> registryLock(registryMutex);
+        std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
+        auto it = machines.find(machineId);
+        if (it == machines.end()) return http::error_response("Machine not found", 404);
+        const Machine& m = it->second;
+        const Json declared = m.declared.is_object() ? m.declared : Json(Json::Object{{"name", m.name}});
+        Json::Object body{{"replica", true},
+                          {"machineId", machineId},
+                          {"engineInstance", engineInstance.empty() ? Json(nullptr) : Json(engineInstance)},
+                          {"name", m.name},
+                          {"sha256", kline::sha256_hex(kline::jcs(declared))},
+                          {"declared", declared}};
+        if (m.cloneOf) {
+          Json::Object held{{"assetId", m.assetId}, {"envelopeId", m.envelopeId}, {"cloneOf", *m.cloneOf},
+                            {"cloneId", machineId}};
+          if (const clones::Clone* c = cloneSpace.by_id(machineId))
+            held["generation"] = static_cast<double>(c->generation);
+          body["asset"] = held;
+        }
+        return ok(body);
+      }
+      if (asset.empty() || envelope.empty())
+        return http::error_response("asset and envelope go together: give both, or neither for a replica clone", 400);
 
       std::unique_lock<std::shared_mutex> registryLock(registryMutex);
       std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
