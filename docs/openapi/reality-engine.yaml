@@ -703,8 +703,8 @@ paths:
     get:
       tags:
       - Engine
-      summary: Stored K-lines (re-kline/2; a stored re-kline/1 as recorded), oldest first by close.commit; a page holds whole
-        commits (RealityEngine_CI#603,
+      summary: 'Stored K-lines (re-kline/2; a stored re-kline/1 as recorded), oldest first by close.commit; a page holds whole
+        commits (RealityEngine_CI#603, #911)'
       parameters:
       - name: outcome
         in: query
