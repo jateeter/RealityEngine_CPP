@@ -55,6 +55,14 @@ struct Controls {
   // The control that names storeMaxBytes, for the budget warning: the PE's
   // composition store shares this store with its own (isreStoreMaxBytes).
   std::string budgetName = "klineStoreMaxBytes";
+  // The longest window, in steps (SURFACE_SPEC "Windows", the span limit):
+  // applied to K-lines that open after it changes.
+  int maxSpan = 256;
+};
+
+// GET /api/klines filters (re-kline/2 adds kind, openReason and chain).
+struct ListFilter {
+  std::optional<std::string> outcome, machine, sequence, kind, openReason, chain;
 };
 
 // One machine's operation in a step's mergeBatch, by corpus name.
@@ -108,6 +116,10 @@ public:
     std::string machine;
     std::string sequence;
     std::string outcome;
+    std::string format;      // re-kline/1 or re-kline/2
+    std::string kind = "episode";
+    std::string openReason = "departure";
+    std::string chain;       // the chain root's id (a /1 record: its own)
     long long closeCommit = 0;
     long closeStep = 0;
     long openStep = 0;
@@ -148,6 +160,7 @@ private:
     long long firstCommit = 0;
     long long lastCommit = 0;
     bool archived = false;
+    std::string format;  // the K-line record format it holds, once it holds one
   };
   std::filesystem::path dir_;
   std::vector<Segment> segments_;
@@ -161,10 +174,15 @@ private:
   void load();
   void write_manifest() const;
   void write_index() const;
-  Segment& active_segment(const std::string& fingerprint, long long commit);
+  Segment& active_segment(const std::string& fingerprint, long long commit, const std::string& format);
   void seal(Segment& s);
   void index_line(const std::string& raw, const std::string& segment, std::uint64_t offset, size_t line);
 };
+
+// "Readings that pin the rules" 7: a record's path and pairs with each run
+// folded into its first step, `repeat` counting the further identical steps.
+// A re-kline/1 record is folded by the same rule before it is compared.
+void fold_runs(Json& record);
 
 class Tracker {
 public:
@@ -200,6 +218,11 @@ public:
   Json open_json() const;
   Json list(const std::optional<std::string>& outcome, const std::optional<std::string>& machine,
             const std::optional<std::string>& sequence, long long since, int limit) const;
+  Json list(const ListFilter& filter, long long since, int limit) const;
+  // The active lists capture starts from, read from the running machines when
+  // capture starts mid-drive and after a restore, so a path already in flight
+  // opens an `entry` K-line (SURFACE_SPEC "Windows", openings).
+  void set_baseline(const std::map<std::string, Machine>& running);
   std::optional<Json> get(const std::string& id) const;
   Json stats() const;
   // A re-kline-bundle/1: JSON Lines, header first. Marks the segments it
@@ -207,10 +230,11 @@ public:
   std::string export_bundle(const std::set<std::string>& outcomes, long long since,
                             const std::set<std::string>& machines);
 
-  // The path length L of the longest initial-to-final path in the resident
-  // corpus; W = L x (hops + 1) is the start-state ring's depth.
+  // Kept for the server's corpus facts; the ring no longer depends on it.
   void set_longest_path(int l) { longestPath_ = l; }
-  int ring_depth() const { return longestPath_ * (controls_.feedbackHops + 1); }
+  // W = klineMaxSpan x (hops + 1), the start-state ring's depth (SURFACE_SPEC
+  // "Windows", the span limit).
+  int ring_depth() const { return controls_.maxSpan * (controls_.feedbackHops + 1); }
 
   // Exposed for tests: the K-line ids open and sustaining now.
   std::vector<std::string> open_ids() const;
@@ -226,6 +250,16 @@ private:
     std::string id;          // assigned when its open boundary ticks
     std::string machine, sequence;
     std::string activator;   // the event id that activated what it holds first
+    std::string reason = "departure";  // departure | entry | continuation | feedback
+    int rank = 3;            // processing order on its open step (reading 12)
+    std::string continues;   // a continuation's or feedback K-line's predecessor
+    std::string chain;       // its chain's root id; empty: it roots its own
+    std::vector<std::string> fedBy;
+    int maxSpan = 256;       // the window it opened under
+    // Interest: the rest reference and the histogram (readings 1 and 2).
+    long rest = -1;          // -1: null, the zero pair
+    std::map<int, double> restIn, restOut;
+    std::map<long, long> histIsre, histOsre;
     Stamp open;
     std::set<std::string> held;
     std::vector<PathEntry> path;
@@ -239,6 +273,21 @@ private:
   struct Sustain {
     std::string id, machine, sequence, event;
     long through = 0;
+  };
+  // A continuation or feedback K-line, opened at the start of the next step
+  // holding what its predecessor held (reading 3).
+  struct Carry {
+    std::string machine, sequence, reason, continues, chain;
+    std::set<std::string> held;
+    std::vector<std::string> fedBy;
+  };
+  // A chain of K-lines across machines (SURFACE_SPEC "K-lines span machines").
+  struct Chain {
+    std::string root;
+    long rootOpenStep = 0;
+    std::set<std::pair<std::string, std::string>> ces;  // (machine, sequence)
+    std::set<std::string> machines;
+    std::set<std::pair<std::string, std::string>> edges;  // machine feeds machine
   };
   struct Closed {  // what a contributor search needs of a recently closed K-line
     std::string machine, sequence;
@@ -271,6 +320,10 @@ private:
 
   std::vector<Open> open_;
   std::vector<Sustain> sustain_;
+  std::vector<Carry> carries_;
+  std::map<std::string, Chain> chains_;        // by root id
+  std::map<std::string, std::string> memberOf_;  // K-line id -> chain root
+  bool baselineSet_ = false;
   std::map<std::string, Closed> closed_;
   std::vector<StepRecord> ring_;
   std::map<std::string, std::vector<ActiveEntry>> baseline_;  // before ring_.front()
@@ -283,6 +336,8 @@ private:
                     const Json& difference, const std::string& subsumedBy, long sustainThrough,
                     bool ringAvailable) const;
   void trim_ring();
+  bool downstream(const Chain& c, const std::string& from, const std::string& to) const;
+  void drop_dead_chains();
   void persist_step(std::vector<Json>& lines);
   Json checkpoint_json() const;
   static std::vector<ActiveEntry> actives_of(const Machine& m);

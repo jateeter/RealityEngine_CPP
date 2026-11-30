@@ -2615,6 +2615,21 @@ static RegionMapping parse_region(const Json& j) {
   return {static_cast<int>(j.at("offset").as_number()), static_cast<int>(j.at("length").as_number())};
 }
 
+std::vector<std::string> ces_disjoint_violations(const Json& machine) {
+  std::set<std::string> bad;
+  for (const auto& sj : machine.at("sequences").is_array() ? machine.at("sequences").array() : Json::Array{}) {
+    std::set<std::string> own;
+    for (const auto& vj : sj.at("events").is_array() ? sj.at("events").array() : Json::Array{}) {
+      const std::string id = vj.at("id").as_string();
+      if (!own.insert(id).second) bad.insert(id);  // a repeated role
+    }
+    for (const auto& vj : sj.at("events").is_array() ? sj.at("events").array() : Json::Array{})
+      for (const auto& n : vj.at("nextEventIds").is_array() ? vj.at("nextEventIds").array() : Json::Array{})
+        if (!own.count(n.as_string())) bad.insert(n.as_string());  // reaches into another CES
+  }
+  return {bad.begin(), bad.end()};
+}
+
 Machine load_machine_from_json_string(const std::string& raw,
                                       std::optional<std::string> overrideId,
                                       const LoadOptions& opts) {
@@ -2667,6 +2682,7 @@ Machine load_machine_from_json_string(const std::string& raw,
   // a violating life-safety machine cannot reach the engine.
   if (opts.strictSta) sta::assert_sta_for_life_safety(root);
   const Json& m = enveloped ? root.at("machine") : root;
+  if (auto bad = ces_disjoint_violations(m); !bad.empty()) throw NotDisjoint(m.at("name").as_string("unnamed"), bad);
   std::string id = overrideId.value_or(make_id("machine"));
   std::string name = m.at("name").as_string("unnamed");
   std::string desc = m.at("description").as_string();
@@ -2752,6 +2768,11 @@ std::vector<Machine> load_machines_from_directory(const std::string& directory, 
     try {
       out.push_back(load_machine_from_json_string(raw, "machine-" + stem, opts));
       out.back().sourceFile = file.filename().string();
+    }
+    catch (const NotDisjoint& e) {
+      std::string ids;
+      for (const auto& x : e.events) ids += (ids.empty() ? "" : ", ") + x;
+      std::cerr << "Refused " << file << " (" << e.machine << "): CESs are not disjoint: " << ids << "\n";
     }
     catch (const std::exception& e) { std::cerr << "Failed to load " << file << ": " << e.what() << "\n"; }
   }
