@@ -405,6 +405,63 @@ int main() {
     CHECK(recs.size() == 1, "and no other K-line");
   }
 
+
+  std::cout << "flow windows: quiescent, with and without an episode; windowed and its continuation\n";
+  {
+    Rig r;
+    r.add(machine_at("Flow", 0, 2, 2, 1, "flow-seq",
+                     ev("f1", {1, 1}, true, {"f2"}) + "," + ev("f2", {1, 0}, false, {}, {1})));
+    r.tracker.controls().flowCapture = true;
+    r.step({{0, 1}});  // 0: one cell moves, nothing matches: a flow K-line opens
+    for (int i = 0; i < 4; ++i) r.step({});  // 1: settles; 2..4 quiet: quiescent at 4
+    r.step({{0, 1}, {1, 1}});  // 5: f1 departs an episode; the flow K-line opens
+    r.step({{0, 1}});          // 6: f2 completes it
+    for (int i = 0; i < 4; ++i) r.step({});  // 7: f2 fails; 8..10 quiet
+    auto recs = r.records();
+    Json a = find(recs, "Flow", "quiescent", 0);
+    CHECK(a.is_object(), "a flow K-line with no episode closes quiescent");
+    if (a.is_object()) {
+      CHECK(a.at("kind").as_string() == "flow" && a.at("focal").at("sequence").is_null(), "kind flow, no sequence");
+      CHECK(num(a.at("close").at("step")) == 4 && a.at("episodes").array().empty() && a.at("path").array().empty(),
+            "it closes at the third quiet step, with no episode and no path");
+      CHECK(num(a.at("window").at("quietSteps")) == 3, "under quietSteps 3");
+      CHECK(jcs(a.at("interest")) == R"({"isre":[[0,4],[1,1]],"osre":[[0,5]],"rest":null})",
+            "its interest against the zero pair: " + jcs(a.at("interest")));
+    }
+    Json b = find(recs, "Flow", "quiescent", 5);
+    Json e = find(recs, "Flow", "completed", 5);
+    CHECK(b.is_object() && e.is_object(), "a flow K-line holds the episode that opened inside it");
+    if (b.is_object() && e.is_object()) {
+      CHECK(num(b.at("close").at("step")) == 10, "it closes quiescent at step 10");
+      CHECK(jcs(b.at("episodes")) == "[\"" + e.at("id").as_string() + "\"]", "episodes names the episode");
+      CHECK(jcs(b.at("path")).find("\"sequence\":\"flow-seq\"") != std::string::npos &&
+                (path_of(b) == std::vector<std::string>{"f1@5", "f2@6"}),
+            "its path holds both matches, each naming its sequence: " + jcs(b.at("path")));
+      CHECK(num(b.at("interest").at("rest")) == 4, "its rest is the step the machine settled at");
+      CHECK(e.at("kind").as_string() == "episode", "the episode is an episode");
+    }
+  }
+  {
+    Rig r;
+    r.add(machine_at("Flow", 0, 2, 2, 1, "flow-seq",
+                     ev("f1", {1, 1}, true, {"f2"}) + "," + ev("f2", {1, 0}, false, {}, {1})));
+    r.tracker.controls().flowCapture = true;
+    r.tracker.controls().maxSpan = 2;
+    r.step({{0, 1}});  // 0: opens
+    r.step({{1, 1}});  // 1: windowed at its second step
+    r.step({{0, 1}});  // 2: the continuation
+    r.tracker.controls().flowCapture = false;  // open flow K-lines run on (reading 21)
+    for (int i = 0; i < 4; ++i) r.step({});
+    auto recs = r.records();
+    Json w = find(recs, "Flow", "windowed", 0);
+    Json c = find_reason(recs, "Flow", "continuation", 2);
+    CHECK(w.is_object() && c.is_object(), "a flow K-line closes windowed and a continuation carries it on");
+    if (w.is_object() && c.is_object()) {
+      CHECK(c.at("continues").as_string() == w.at("id").as_string() && c.at("kind").as_string() == "flow",
+            "the continuation is a flow K-line continuing it");
+      CHECK(jcs(c.at("activeBefore")) == jcs(w.at("activeAfter")), "contiguous");
+    }
+  }
   std::cout << "CESs that are not disjoint are refused\n";
   {
     bool refused = false;

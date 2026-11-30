@@ -2730,6 +2730,38 @@ private:
       };
       controls.push_back(std::move(span));
     }
+    // Phase 2, flow windows: klineFlowCapture opens new flow K-lines, and
+    // klineQuietSteps (in [1, 1024]) closes one; both apply to K-lines that
+    // open after they change (SURFACE_SPEC "Flow windows").
+    controls.push_back(EngineControl{
+      "klineFlowCapture", "engine",
+      [this] { return control_json("klineFlowCapture", "engine", klines->controls().flowCapture, false); },
+      [this](const Json& body, std::string& error, int& status) {
+        if (!body.at("value").is_bool()) {
+          error = "klineFlowCapture requires a boolean `value`";
+          status = 400;
+          return false;
+        }
+        klines->controls().flowCapture = body.at("value").as_bool();
+        return true;
+      },
+      [this] { klines->controls().flowCapture = false; }
+    });
+    {
+      EngineControl quiet = whole_number_control(
+          "klineQuietSteps", 3, 1024, [this] { return static_cast<long long>(klines->controls().quietSteps); },
+          [this](long long v) { klines->controls().quietSteps = static_cast<int>(v); });
+      auto inner = quiet.write;
+      quiet.write = [inner](const Json& body, std::string& error, int& status) {
+        if (body.at("value").is_number() && body.at("value").as_number() < 1) {
+          error = "klineQuietSteps requires a whole-number `value` in [1, 1024]";
+          status = 400;
+          return false;
+        }
+        return inner(body, error, status);
+      };
+      controls.push_back(std::move(quiet));
+    }
     controls.push_back(whole_number_control(
         "klineStoreMaxBytes", 2147483648LL, 9007199254740991LL, [this] { return klines->controls().storeMaxBytes; },
         [this](long long v) { klines->controls().storeMaxBytes = v; klines->refresh_budget(); }));

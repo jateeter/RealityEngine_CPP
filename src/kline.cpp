@@ -806,6 +806,7 @@ void Tracker::on_step(const StepView& v) {
     std::string activator;
     std::string joinChain;        // a new K-line's chain, decided now; empty: a new root
     int carry = -1;               // the continuation or feedback carry its close opens
+    bool isFlow = false;          // a flow K-line (phase 2): ticks after its machine's episodes
   };
   std::vector<Touch> touches;
   std::vector<Open> opened;
@@ -874,10 +875,19 @@ void Tracker::on_step(const StepView& v) {
     const auto& seqResults = rit->second->transitionResult.sequenceResults;
     const Vector& input = rit->second->transitionResult.inputVector;
     const RegionMapping inRegion = m->perceptualMapping ? m->perceptualMapping->input : RegionMapping{};
+    // Every event that matched on this machine, by (sequence, event), and
+    // whether one without successors did (readings 14 and 18).
+    std::vector<std::pair<std::string, std::string>> machineMatched;
+    bool finalMatched = false;
     for (const auto& [sid, seq] : m->sequence_map()) {
       auto sr = seqResults.find(sid);
       if (sr == seqResults.end()) continue;
       const std::set<std::string> matched(sr->second.matchedVectors.begin(), sr->second.matchedVectors.end());
+      for (const auto& e : matched) {
+        machineMatched.push_back({sid, e});
+        auto it = seq.event_map().find(e);
+        if (it != seq.event_map().end() && it->second.next_vector_ids().empty()) finalMatched = true;
+      }
       const std::set<std::string> activated(sr->second.activatedVectors.begin(), sr->second.activatedVectors.end());
       const auto& events = seq.event_map();
       auto isActive = [&](const std::string& e) { auto it = events.find(e); return it != events.end() && it->second.is_active(); };
@@ -1024,11 +1034,11 @@ void Tracker::on_step(const StepView& v) {
           if (!feeders.empty()) {
             t.closeOutcome = "fed-back";
             t.carry = static_cast<int>(nextCarries.size());
-            nextCarries.push_back({name, sid, "feedback", "", "", next, feeders});
+            nextCarries.push_back({"episode", name, sid, "feedback", "", "", next, feeders});
           } else if (k - kl.open.step + 1 >= kl.maxSpan) {
             t.closeOutcome = "windowed";
             t.carry = static_cast<int>(nextCarries.size());
-            nextCarries.push_back({name, sid, "continuation", "", root, next, {}});
+            nextCarries.push_back({"episode", name, sid, "continuation", "", root, next, {}});
           }
         }
         kl.held = std::move(next);
@@ -1094,6 +1104,87 @@ void Tracker::on_step(const StepView& v) {
         touches.push_back(std::move(t));
       }
     }
+    // ── Flow windows (phase 2), per machine, after its sequences ──
+    {
+      const RegionMapping outRegion = m->perceptualMapping ? m->perceptualMapping->output : RegionMapping{};
+      std::sort(machineMatched.begin(), machineMatched.end());
+      bool atRest = !finalMatched;
+      for (const auto& a : current_[name]) {
+        auto sq = m->sequence_map().find(a.sequence);
+        if (sq == m->sequence_map().end()) continue;
+        auto ev = sq->second.event_map().find(a.event);
+        if (ev != sq->second.event_map().end() && !ev->second.isInitial) atRest = false;
+      }
+      const auto curIn = cells_in(rec.isre, inRegion);
+      const auto curOut = cells_in(rec.osre, outRegion);
+      const Rest rest = rest_.count(name) ? rest_.at(name) : Rest{};
+      size_t fi = SIZE_MAX;
+      bool fNew = false;
+      for (size_t i = 0; i < open_.size(); ++i)
+        if (open_[i].kind == "flow" && open_[i].machine == name && stillOpen[i]) fi = i;
+      auto flowOpen = [&](const std::string& reason) {
+        Open kl = newOpen(name, m, "", reason, "");
+        kl.kind = "flow";
+        kl.rank = 0;
+        kl.quietSteps = controls_.quietSteps;
+        kl.rest = rest.step;
+        kl.restIn = rest.in;
+        kl.restOut = rest.out;
+        opened.push_back(std::move(kl));
+        fi = opened.size() - 1;
+        fNew = true;
+      };
+      if (fi == SIZE_MAX)
+        for (const auto& c : carries)
+          if (c.kind == "flow" && c.machine == name) {
+            flowOpen("continuation");
+            opened[fi].continues = c.continues;
+            break;
+          }
+      if (fi == SIZE_MAX && controls_.flowCapture &&
+          (deviation(curIn, rest.in) != 0 || deviation(curOut, rest.out) != 0 || !atRest))
+        flowOpen("departure");
+      if (fi != SIZE_MAX) {
+        Open& fl = fNew ? opened[fi] : open_[fi];
+        for (const auto& [sq, e] : machineMatched) {
+          const RealityEvent& ev = m->sequence_map().at(sq).event_map().at(e);
+          PathEntry p;
+          p.sequence = sq;
+          p.event = e;
+          p.step = k;
+          p.milestone = !ev.output_vectors().empty() && !ev.next_vector_ids().empty();
+          Json::Array outs;
+          for (const auto& o : ev.output_vectors()) outs.push_back(vector_json(o.vector));
+          p.outputs = outs;
+          fl.path.push_back(std::move(p));
+        }
+        const StepRecord* prev = record_for(k - 1);
+        const bool quiet = atRest && prev && cells_in(prev->isre, inRegion) == curIn &&
+                           cells_in(prev->osre, outRegion) == curOut;
+        fl.quiet = quiet ? fl.quiet + 1 : 0;
+        Touch t;
+        t.isFlow = true;
+        t.isNew = fNew;
+        t.openIndex = fi;
+        t.machine = name;
+        t.openStep = fl.open.step;
+        t.rank = 0;
+        if (fl.quiet >= fl.quietSteps) {
+          t.closeOutcome = "quiescent";
+          rest_[name] = Rest{k, curIn, curOut};  // the machine settled here (reading 15)
+        } else if (k - fl.open.step + 1 >= fl.maxSpan) {
+          t.closeOutcome = "windowed";
+          t.carry = static_cast<int>(nextCarries.size());
+          Carry c;
+          c.kind = "flow";
+          c.machine = name;
+          c.reason = "continuation";
+          nextCarries.push_back(std::move(c));
+        }
+        if (!fNew && !t.closeOutcome.empty()) stillOpen[fi] = false;
+        touches.push_back(std::move(t));
+      }
+    }
   }
   sustain_.erase(std::remove_if(sustain_.begin(), sustain_.end(), [](const Sustain& s) { return s.through < 0; }),
                  sustain_.end());
@@ -1101,7 +1192,7 @@ void Tracker::on_step(const StepView& v) {
   // Chains of the new K-lines (reading 11), decided against the chains as
   // they stood before this step.
   for (auto& t : touches) {
-    if (!t.isNew || !t.sustainEndOf.empty()) continue;
+    if (!t.isNew || !t.sustainEndOf.empty() || t.isFlow) continue;
     Open& kl = opened[t.openIndex];
     if (kl.reason == "departure" || kl.reason == "entry") {
       kl.fedBy = feederIds(kl.machine);
@@ -1125,13 +1216,15 @@ void Tracker::on_step(const StepView& v) {
   }
 
   // ── Ticks, in record order ──
+  // A machine's flow K-line comes after its episode K-lines (reading 20).
   std::stable_sort(touches.begin(), touches.end(), [](const Touch& a, const Touch& b) {
-    return std::tie(a.machine, a.sequence, a.openStep, a.rank, a.activator) <
-           std::tie(b.machine, b.sequence, b.openStep, b.rank, b.activator);
+    return std::tie(a.machine, a.isFlow, a.sequence, a.openStep, a.rank, a.activator) <
+           std::tie(b.machine, b.isFlow, b.sequence, b.openStep, b.rank, b.activator);
   });
   std::vector<Json> lines;
   auto refOpen = [&](const Touch& t) -> Open& { return t.isNew ? opened[t.openIndex] : open_[t.openIndex]; };
-  for (auto& t : touches) {
+  for (size_t ti = 0; ti < touches.size(); ++ti) {
+    Touch& t = touches[ti];
     if (!t.sustainEndOf.empty()) {
       const long long l = tick_();
       lines.push_back(Json::Object{{"format", "re-kline-event/1"}, {"kline", t.sustainEndOf}, {"event", "sustain-end"},
@@ -1140,7 +1233,19 @@ void Tracker::on_step(const StepView& v) {
       continue;
     }
     Open& kl = refOpen(t);
-    if (t.isNew) {
+    if (t.isFlow) {
+      // A flow K-line: no chain, and the episodes of its machine that opened
+      // on this step, ticked already (readings 19 and 20).
+      if (t.isNew) {
+        kl.open.lamport = tick_();
+        kl.id = instance_ + ":" + std::to_string(kl.open.lamport);
+        kl.chain = kl.id;
+      }
+      for (size_t j = 0; j < ti; ++j)
+        if (!touches[j].isFlow && touches[j].isNew && touches[j].sustainEndOf.empty() && touches[j].machine == t.machine &&
+            touches[j].openStep == k)
+          kl.episodes.push_back(refOpen(touches[j]).id);
+    } else if (t.isNew) {
       kl.open.lamport = tick_();
       kl.id = instance_ + ":" + std::to_string(kl.open.lamport);
       // Its chain: joined, carried on, or rooted by itself.
@@ -1221,6 +1326,32 @@ void Tracker::on_step(const StepView& v) {
   lastCommit_ = v.commit;
   persist_step(lines);
   trim_ring();
+}
+
+namespace {
+
+Json strings_json(const std::vector<std::string>& v) {
+  Json::Array a;
+  for (const auto& x : v) a.emplace_back(x);
+  return a;
+}
+Json cells_json(const std::map<int, double>& m) {
+  Json::Array a;
+  for (const auto& [i, x] : m) a.push_back(Json::Array{static_cast<double>(i), x});
+  return a;
+}
+Json hist_json(const std::map<long, long>& m) {
+  Json::Array a;
+  for (const auto& [d, n] : m) a.push_back(Json::Array{static_cast<double>(d), static_cast<double>(n)});
+  return a;
+}
+
+}  // namespace
+
+Json Tracker::path_entry_json(const PathEntry& p) {
+  Json::Object o{{"event", p.event}, {"step", static_cast<double>(p.step)}, {"milestone", p.milestone}, {"outputs", p.outputs}};
+  if (!p.sequence.empty()) o["sequence"] = p.sequence;  // a flow K-line's (reading 18)
+  return o;
 }
 
 Json Tracker::build_record(const Open& k, const std::string& outcome, const Json& reason, const Stamp& close,
@@ -1339,8 +1470,7 @@ Json Tracker::build_record(const Open& k, const std::string& outcome, const Json
 
   Json::Array path;
   for (const auto& p : k.path)
-    path.push_back(Json::Object{{"event", p.event}, {"step", static_cast<double>(p.step)},
-                                {"milestone", p.milestone}, {"outputs", p.outputs}});
+    path.push_back(path_entry_json(p));
   Json::Array scopeJson;
   for (const auto& s : scope) scopeJson.emplace_back(s);
   const bool completed = outcome == "completed";
@@ -1356,19 +1486,20 @@ Json Tracker::build_record(const Open& k, const std::string& outcome, const Json
   Json rec = Json::Object{
     {"format", "re-kline/2"},
     {"id", k.id},
-    {"kind", "episode"},
+    {"kind", k.kind},
     {"corpus", Json::Object{{"algorithm", "sha256/resident-declared-v1"}, {"fingerprint", fingerprint_}}},
-    {"focal", Json::Object{{"machine", k.machine}, {"sequence", k.sequence}}},
+    {"focal", Json::Object{{"machine", k.machine}, {"sequence", k.kind == "flow" ? Json(nullptr) : Json(k.sequence)}}},
     {"outcome", outcome},
     {"reason", reason},
     {"open", open},
     {"chain", k.chain.empty() ? k.id : k.chain},
     {"fedBy", fedBy},
     {"continues", k.continues.empty() ? Json(nullptr) : Json(k.continues)},
-    {"episodes", Json::Array{}},
+    {"episodes", strings_json(k.episodes)},
     {"interest", Json::Object{{"rest", k.rest < 0 ? Json(nullptr) : Json(static_cast<double>(k.rest))},
                               {"isre", histogram(k.histIsre)}, {"osre", histogram(k.histOsre)}}},
-    {"window", Json::Object{{"maxSpan", static_cast<double>(k.maxSpan)}, {"quietSteps", nullptr}}},
+    {"window", Json::Object{{"maxSpan", static_cast<double>(k.maxSpan)},
+                            {"quietSteps", k.kind == "flow" ? Json(static_cast<double>(k.quietSteps)) : Json(nullptr)}}},
     {"close", close.json()},
     {"path", path},
     {"difference", difference},
@@ -1470,6 +1601,7 @@ void Tracker::on_reset() {
   carries_.clear();
   chains_.clear();
   memberOf_.clear();
+  rest_.clear();  // every machine's rest is the zero pair again (reading 15)
   persist_step(lines);
   ring_.clear();
   baseline_.clear();
@@ -1505,29 +1637,11 @@ void Tracker::on_machine_removed(const std::string& machineName) {
                                 [&](const Carry& c) { return c.machine == machineName; }),
                  carries_.end());
   drop_dead_chains();
+  rest_.erase(machineName);
   current_.erase(machineName);
   persist_step(lines);
 }
 
-namespace {
-
-Json strings_json(const std::vector<std::string>& v) {
-  Json::Array a;
-  for (const auto& x : v) a.emplace_back(x);
-  return a;
-}
-Json cells_json(const std::map<int, double>& m) {
-  Json::Array a;
-  for (const auto& [i, x] : m) a.push_back(Json::Array{static_cast<double>(i), x});
-  return a;
-}
-Json hist_json(const std::map<long, long>& m) {
-  Json::Array a;
-  for (const auto& [d, n] : m) a.push_back(Json::Array{static_cast<double>(d), static_cast<double>(n)});
-  return a;
-}
-
-}  // namespace
 
 Json Tracker::checkpoint_json() const {
   Json::Array open;
@@ -1535,8 +1649,7 @@ Json Tracker::checkpoint_json() const {
     Json::Array held, path;
     for (const auto& e : kl.held) held.emplace_back(e);
     for (const auto& p : kl.path)
-      path.push_back(Json::Object{{"event", p.event}, {"step", static_cast<double>(p.step)},
-                                  {"milestone", p.milestone}, {"outputs", p.outputs}});
+      path.push_back(path_entry_json(p));
     open.push_back(Json::Object{
       {"id", kl.id}, {"machine", kl.machine}, {"sequence", kl.sequence}, {"activator", kl.activator},
       {"open", kl.open.json()}, {"held", held}, {"path", path}, {"refusedBy", kl.refusedBy},
@@ -1548,7 +1661,9 @@ Json Tracker::checkpoint_json() const {
       {"continues", kl.continues}, {"chain", kl.chain.empty() ? kl.id : kl.chain}, {"fedBy", strings_json(kl.fedBy)},
       {"maxSpan", static_cast<double>(kl.maxSpan)}, {"rest", static_cast<double>(kl.rest)},
       {"restIn", cells_json(kl.restIn)}, {"restOut", cells_json(kl.restOut)},
-      {"histIsre", hist_json(kl.histIsre)}, {"histOsre", hist_json(kl.histOsre)}});
+      {"histIsre", hist_json(kl.histIsre)}, {"histOsre", hist_json(kl.histOsre)},
+      {"kind", kl.kind}, {"quietSteps", static_cast<double>(kl.quietSteps)}, {"quiet", static_cast<double>(kl.quiet)},
+      {"episodes", strings_json(kl.episodes)}});
   }
   Json::Array sustains;
   for (const auto& s : sustain_)
@@ -1582,8 +1697,12 @@ void Tracker::recover() {
     kl.activator = o.at("activator").as_string();
     kl.open = Stamp::from(o.at("open"));
     for (const auto& p : o.at("path").array())
-      kl.path.push_back({p.at("event").as_string(), static_cast<long>(p.at("step").as_number()),
-                         p.at("milestone").as_bool(), p.at("outputs")});
+      kl.path.push_back({p.at("sequence").as_string(), p.at("event").as_string(),
+                         static_cast<long>(p.at("step").as_number()), p.at("milestone").as_bool(), p.at("outputs")});
+    if (o.at("kind").is_string()) kl.kind = o.at("kind").as_string();
+    if (o.at("quietSteps").is_number()) kl.quietSteps = static_cast<int>(o.at("quietSteps").as_number());
+    for (const auto& e : o.at("episodes").is_array() ? o.at("episodes").array() : Json::Array{})
+      kl.episodes.push_back(e.as_string());
     kl.focalPairs = o.at("focalPairs");
     kl.focalActiveBefore = o.at("focalActiveBefore");
     // re-kline/2's window state; a re-kline-open/1 checkpoint has none.
@@ -1618,6 +1737,7 @@ void Tracker::start_capture() {
   open_.clear();
   sustain_.clear();
   carries_.clear();
+  rest_.clear();
   chains_.clear();
   memberOf_.clear();
   baselineSet_ = false;
@@ -1656,10 +1776,11 @@ Json Tracker::open_json() const {
   for (const Open* kl : list) {
     Json::Array path, held;
     for (const auto& p : kl->path)
-      path.push_back(Json::Object{{"event", p.event}, {"step", static_cast<double>(p.step)},
-                                  {"milestone", p.milestone}, {"outputs", p.outputs}});
+      path.push_back(path_entry_json(p));
     for (const auto& e : kl->held) held.emplace_back(e);
-    out.push_back(Json::Object{{"id", kl->id}, {"focal", Json::Object{{"machine", kl->machine}, {"sequence", kl->sequence}}},
+    out.push_back(Json::Object{{"id", kl->id}, {"kind", kl->kind},
+                               {"focal", Json::Object{{"machine", kl->machine},
+                                                      {"sequence", kl->kind == "flow" ? Json(nullptr) : Json(kl->sequence)}}},
                                {"open", kl->open.json()}, {"path", path}, {"held", held}});
   }
   return Json::Object{{"commit", static_cast<double>(lastCommit_)}, {"open", out}};
@@ -1736,7 +1857,11 @@ std::string Tracker::export_bundle(const std::set<std::string>& outcomes, long l
   Json::Object ctl{{"klineCapture", controls_.capture},
                    {"klineFeedbackHops", static_cast<double>(controls_.feedbackHops)},
                    {"klineStoreMaxBytes", static_cast<double>(controls_.storeMaxBytes)}};
-  if (!v1) ctl["klineMaxSpan"] = static_cast<double>(controls_.maxSpan);
+  if (!v1) {
+    ctl["klineMaxSpan"] = static_cast<double>(controls_.maxSpan);
+    ctl["klineFlowCapture"] = controls_.flowCapture;
+    ctl["klineQuietSteps"] = static_cast<double>(controls_.quietSteps);
+  }
   Json header = Json::Object{
     {"format", v1 ? "re-kline-bundle/1" : "re-kline-bundle/2"},
     {"source", Json::Object{{"instance", instance_}}},

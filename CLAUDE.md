@@ -169,7 +169,8 @@ store, `<INSTANCE_KLINE_DIR>/<uuid>/` (default the clock dir's sibling
 checkpointed in `open.json`. A minted UUID keeps K-lines in memory only. The
 controls `klineCapture` (default `false` until the PE half lands; owner,
 2026-11-26), `klineFeedbackHops`, `klineMaxSpan` (default 256, in [1, 65536],
-applied at open) and `klineStoreMaxBytes` are on
+applied at open), the phase 2 flow-window controls `klineFlowCapture` (default
+`false`) and `klineQuietSteps` (default 3, in [1, 1024]), and `klineStoreMaxBytes` are on
 `/api/engine/config`, as on LSP and Scala; `RE_KLINE_CAPTURE=1` sets capture's
 initial value. Turning capture off leaves the store untouched; turning it on
 closes what the checkpoint holds first. The routes (`/api/klines`, `/open`,
@@ -178,7 +179,8 @@ closes what the checkpoint holds first. The routes (`/api/klines`, `/open`,
 the interest histogram, a loop and re-entry into an initial event, an `entry`
 after capture starts mid-drive (`set_baseline`, also called after a restore),
 `windowed` and its continuation, an RS1 -> RS2 chain with its `fed-back`
-close and `feedback` K-line, a self-feeding run, and CES disjointness. The
+close and `feedback` K-line, a self-feeding run, CES disjointness, and flow windows: a `quiescent` flow K-line
+with and without an episode, and a `windowed` one with its continuation. The
 loader refuses a machine whose CESs are not disjoint (`NotDisjoint`): boot
 logs and skips it, and the POST routes answer 422.
 
