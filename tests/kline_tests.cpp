@@ -4,6 +4,8 @@
 #include "reality/kline.hpp"
 #include "reality/reality.hpp"
 
+using reality::kline::jcs;
+
 #include <filesystem>
 #include <iostream>
 #include <set>
@@ -39,6 +41,29 @@ std::string machine(const std::string& name, int in, int out, const std::string&
          "\"arbiterRule\":\"PASSTHROUGH\",\"matchAlgorithm\":\"gte\","
          "\"perceptualMapping\":{\"input\":{\"offset\":" + std::to_string(in) + ",\"length\":2},"
          "\"output\":{\"offset\":" + std::to_string(out) + ",\"length\":2}},"
+         "\"sequences\":[{\"id\":\"" + seq + "\",\"name\":\"" + seq + "\",\"events\":[" + events + "]}]}}";
+}
+
+std::string ev(const std::string& id, std::vector<int> values, bool initial, std::vector<std::string> next,
+               std::vector<int> out = {}) {
+  std::string els;
+  for (size_t i = 0; i < values.size(); ++i)
+    els += (i ? "," : "") + std::string("{\"value\":") + std::to_string(values[i]) + ",\"threshold\":0.5}";
+  std::string nx;
+  for (size_t i = 0; i < next.size(); ++i) nx += (i ? "," : "") + std::string("\"") + next[i] + "\"";
+  std::string ov;
+  for (size_t i = 0; i < out.size(); ++i) ov += (i ? "," : "") + std::to_string(out[i]);
+  return "{\"id\":\"" + id + "\",\"elements\":[" + els + "],\"isInitial\":" + (initial ? "true" : "false") +
+         (next.empty() ? "" : ",\"nextEventIds\":[" + nx + "]") +
+         (out.empty() ? "" : ",\"outputEvents\":[{\"id\":\"" + id + "-out\",\"vector\":[" + ov + "]}]") + "}";
+}
+
+std::string machine_at(const std::string& name, int in, int inLen, int out, int outLen, const std::string& seq,
+                       const std::string& events) {
+  return "{\"version\":\"1.0.0\",\"machine\":{\"name\":\"" + name + "\",\"description\":\"kline test\","
+         "\"arbiterRule\":\"PASSTHROUGH\",\"matchAlgorithm\":\"gte\","
+         "\"perceptualMapping\":{\"input\":{\"offset\":" + std::to_string(in) + ",\"length\":" + std::to_string(inLen) + "},"
+         "\"output\":{\"offset\":" + std::to_string(out) + ",\"length\":" + std::to_string(outLen) + "}},"
          "\"sequences\":[{\"id\":\"" + seq + "\",\"name\":\"" + seq + "\",\"events\":[" + events + "]}]}}";
 }
 
@@ -89,10 +114,24 @@ Json find(const std::vector<Json>& recs, const std::string& machine, const std::
 
 std::vector<std::string> path_of(const Json& r) {
   std::vector<std::string> out;
-  for (const auto& p : r.at("path").array()) out.push_back(p.at("event").as_string() + "@" +
-                                                           std::to_string(static_cast<long>(p.at("step").as_number())));
+  for (const auto& p : r.at("path").array()) {
+    std::string e = p.at("event").as_string() + "@" + std::to_string(static_cast<long>(p.at("step").as_number()));
+    const long rep = static_cast<long>(p.at("repeat").as_number());
+    if (rep > 0) e += "x" + std::to_string(rep + 1);
+    out.push_back(e);
+  }
   return out;
 }
+
+Json find_reason(const std::vector<Json>& recs, const std::string& machine, const std::string& reason, long openStep) {
+  for (const auto& r : recs)
+    if (r.at("focal").at("machine").as_string() == machine && r.at("open").at("reason").as_string() == reason &&
+        static_cast<long>(r.at("open").at("step").as_number()) == openStep)
+      return r;
+  return nullptr;
+}
+
+long num(const Json& j) { return static_cast<long>(j.as_number()); }
 
 }  // namespace
 
@@ -179,7 +218,8 @@ int main() {
     Json c = find(recs, "Dwell", "completed", 0);
     CHECK(c.is_object(), "the dwell completes as one K-line");
     if (c.is_object())
-      CHECK((path_of(c) == std::vector<std::string>{"d0@0", "d1@1", "d1@2", "d2@3"}), "the dwell is recorded again");
+      CHECK((path_of(c) == std::vector<std::string>{"d0@0", "d1@1x2", "d2@3"}),
+            "the dwell repeats one identical step: one run of two (reading 7)");
     CHECK(recs.size() == 1, "and no other K-line");
   }
 
@@ -218,6 +258,168 @@ int main() {
     CHECK(r.tracker.open_ids().empty(), "nothing is left open");
   }
 
+  std::cout << "re-kline/2: kind, opening, chain, window, interest\n";
+  {
+    Rig r;
+    r.add(machine("Linear", 0, 10, "lin",
+                  event("e0", {1, 0}, true, {"e1"}, false) + "," + event("e1", {0, 1}, false, {"e2"}, false) + "," +
+                      event("e2", {1, 1}, false, {}, true)));
+    r.step({{0, 1}});
+    r.step({{1, 1}});
+    r.step({{0, 1}, {1, 1}});
+    auto recs = r.records();
+    Json c = find(recs, "Linear", "completed", 0);
+    CHECK(c.is_object() && c.at("format").as_string() == "re-kline/2", "records are re-kline/2");
+    if (c.is_object()) {
+      CHECK(c.at("kind").as_string() == "episode" && c.at("open").at("reason").as_string() == "departure",
+            "an episode that departed");
+      CHECK(c.at("chain").as_string() == c.at("id").as_string() && c.at("fedBy").array().empty() &&
+                c.at("continues").is_null() && c.at("episodes").array().empty(),
+            "a root of its own chain, fed by nothing, continuing nothing");
+      CHECK(num(c.at("window").at("maxSpan")) == 256 && c.at("window").at("quietSteps").is_null(), "the default window");
+      const Json& in = c.at("interest");
+      CHECK(in.at("rest").is_null(), "no step before it: the rest is the zero pair");
+      CHECK(jcs(in.at("isre")) == "[[1,2],[2,1]]", "ISRE deviations 1, 1, 2 cells from rest: " + jcs(in.at("isre")));
+      CHECK(jcs(in.at("osre")) == "[[0,2],[2,1]]", "OSRE deviations 0, 0, 2: " + jcs(in.at("osre")));
+    }
+  }
+
+  std::cout << "loops stay inside the K-line: a b b a c\n";
+  {
+    Rig r;
+    r.add(machine_at("Loop", 0, 2, 2, 1, "loop",
+                     ev("a", {1, 1}, true, {"b", "c"}) + "," + ev("b", {1, 0}, false, {"b", "a"}) + "," +
+                         ev("c", {0, 1}, false, {}, {1})));
+    r.step({{0, 1}, {1, 1}});  // 0: a departs, holds b and c
+    r.step({{0, 1}});          // 1: b; it dwells and holds a (re-entry)
+    r.step({{0, 1}});          // 2: b again
+    r.step({{0, 1}, {1, 1}});  // 3: a, held: advances the K-line, opens nothing
+    r.step({{1, 1}});          // 4: c completes
+    auto recs = r.records();
+    Json c = find(recs, "Loop", "completed", 0);
+    CHECK(c.is_object(), "one K-line completes the loop");
+    if (c.is_object())
+      CHECK((path_of(c) == std::vector<std::string>{"a@0", "b@1x2", "a@3", "c@4"}),
+            "its path is the word a b b a c, the dwell one run");
+    CHECK(recs.size() == 1, "the return to the initial event opened no departure");
+  }
+
+  std::cout << "entry: capture turned on mid-drive opens the path in flight\n";
+  {
+    Rig r;
+    r.add(machine("Linear", 0, 10, "lin",
+                  event("e0", {1, 0}, true, {"e1"}, false) + "," + event("e1", {0, 1}, false, {"e2"}, false) + "," +
+                      event("e2", {1, 1}, false, {}, true)));
+    r.tracker.controls().capture = false;
+    r.step({{0, 1}});  // 0: e0 departs, unobserved
+    r.tracker.start_capture();
+    r.tracker.set_baseline(r.rt.running_machines());
+    r.step({{1, 1}});          // 1: e1, held by an entry
+    r.step({{0, 1}, {1, 1}});  // 2: e2 completes it
+    auto recs = r.records();
+    Json e = find_reason(recs, "Linear", "entry", 1);
+    CHECK(e.is_object() && e.at("outcome").as_string() == "completed", "an entry opens at step 1 and completes");
+    if (e.is_object()) CHECK((path_of(e) == std::vector<std::string>{"e1@1", "e2@2"}), "its path starts in flight");
+  }
+
+  std::cout << "windowed: a path longer than klineMaxSpan, and a contiguous continuation\n";
+  {
+    Rig r;
+    r.add(machine_at("Long", 0, 2, 2, 1, "long",
+                     ev("l1", {1, 1}, true, {"l2"}) + "," + ev("l2", {1, 0}, false, {"l3"}) + "," +
+                         ev("l3", {0, 1}, false, {"l4"}) + "," + ev("l4", {1, 0}, false, {"l5"}) + "," +
+                         ev("l5", {0, 1}, false, {"l6"}) + "," + ev("l6", {0, 0}, false, {}, {1})));
+    r.tracker.controls().maxSpan = 3;
+    r.step({{0, 1}, {1, 1}});      // 0
+    r.tracker.controls().maxSpan = 100;  // opened under 3: it keeps 3
+    r.step({{0, 1}});              // 1
+    r.step({{1, 1}});              // 2: windowed
+    r.step({{0, 1}});              // 3: the continuation's first match
+    r.step({{1, 1}});              // 4
+    r.step({});                    // 5: l6 completes
+    auto recs = r.records();
+    Json w = find(recs, "Long", "windowed", 0);
+    Json c = find_reason(recs, "Long", "continuation", 3);
+    CHECK(w.is_object() && num(w.at("close").at("step")) == 2, "closes windowed at its third step");
+    CHECK(w.is_object() && num(w.at("window").at("maxSpan")) == 3, "under the window it opened with");
+    CHECK(c.is_object() && c.at("outcome").as_string() == "completed", "the continuation completes the path");
+    if (w.is_object() && c.is_object()) {
+      CHECK(c.at("continues").as_string() == w.at("id").as_string(), "continues names it");
+      CHECK(c.at("chain").as_string() == w.at("chain").as_string(), "and keeps its chain (reading 10)");
+      CHECK(jcs(c.at("activeBefore")) == jcs(w.at("activeAfter")), "contiguous: activeBefore is its activeAfter");
+      CHECK(num(c.at("window").at("maxSpan")) == 100, "the continuation opened under the changed window");
+      CHECK(num(c.at("interest").at("rest")) == 2, "its rest is the predecessor's close step (reading 2)");
+    }
+  }
+
+  std::cout << "chains: RS1 feeds RS2; RS2 feeds back into RS1\n";
+  {
+    Rig r;
+    r.add(machine_at("RS1", 0, 2, 2, 1, "rs1",
+                     ev("a", {1, 0}, true, {"b"}) + "," + ev("b", {1, 0}, false, {"b", "c"}, {1}) + "," +
+                         ev("c", {0, 1}, false, {}, {0})));
+    r.add(machine_at("RS2", 2, 1, 1, 1, "rs2", ev("a2", {1}, true, {"b2"}) + "," + ev("b2", {1}, false, {}, {1})));
+    r.step({{0, 1}});          // 0: RS1 departs (X)
+    r.step({{0, 1}});          // 1: X's milestone writes cell 2
+    r.step({{0, 1}, {2, 1}});  // 2: RS2 departs (Y), fed by X: joins X's chain
+    r.step({{0, 1}, {2, 1}});  // 3: Y completes, writing cell 1, RS1's input
+    r.step({{0, 1}, {2, 1}});  // 4: Y fed RS1: X closes fed-back
+    r.step({{0, 1}, {2, 1}});  // 5: a feedback K-line on RS1
+    r.step({{1, 1}});          // 6: c completes it
+    auto recs = r.records();
+    Json x = find(recs, "RS1", "fed-back", 0);
+    Json y = find(recs, "RS2", "completed", 2);
+    Json z = find_reason(recs, "RS1", "feedback", 5);
+    CHECK(x.is_object() && num(x.at("close").at("step")) == 4, "RS1's member closes fed-back at step 4");
+    CHECK(y.is_object(), "RS2's member completes");
+    if (x.is_object() && y.is_object()) {
+      CHECK(y.at("chain").as_string() == x.at("id").as_string(), "RS2's member joined RS1's chain");
+      CHECK(jcs(y.at("fedBy")) == "[\"" + x.at("id").as_string() + "\"]", "fed by RS1's member");
+    }
+    CHECK(z.is_object() && z.at("outcome").as_string() == "completed", "a feedback K-line opens on RS1 at step 5 and completes");
+    if (x.is_object() && y.is_object() && z.is_object()) {
+      CHECK(z.at("continues").as_string() == x.at("id").as_string(), "it carries RS1's member on");
+      CHECK(z.at("chain").as_string() == z.at("id").as_string(), "and roots a new chain");
+      CHECK(jcs(z.at("fedBy")) == "[\"" + y.at("id").as_string() + "\"]", "fed by RS2's member");
+    }
+  }
+
+  std::cout << "self-feed is one member, one run\n";
+  {
+    Rig r;
+    r.add(machine_at("Self", 0, 2, 1, 1, "self",
+                     ev("s1", {1, 0}, true, {"s2"}) + "," + ev("s2", {1, 1}, false, {"s2", "s3"}, {1}) + "," +
+                         ev("s3", {0, 0}, false, {}, {0})));
+    r.step({{0, 1}});          // 0: departs
+    r.step({{0, 1}, {1, 1}});  // 1: s2 writes its own input cell 1
+    r.step({{0, 1}, {1, 1}});  // 2
+    r.step({{0, 1}, {1, 1}});  // 3
+    r.step({});                // 4: s3 completes
+    auto recs = r.records();
+    Json c = find(recs, "Self", "completed", 0);
+    CHECK(c.is_object(), "it completes, never fed-back");
+    if (c.is_object()) {
+      CHECK((path_of(c) == std::vector<std::string>{"s1@0", "s2@1x3", "s3@4"}), "the held s2 is one run of three");
+      CHECK(c.at("fedBy").array().empty(), "self-feed is no feed");
+    }
+    CHECK(recs.size() == 1, "and no other K-line");
+  }
+
+  std::cout << "CESs that are not disjoint are refused\n";
+  {
+    bool refused = false;
+    try {
+      load_machine_from_json_string(
+          "{\"version\":\"1.0.0\",\"machine\":{\"name\":\"ND\",\"perceptualMapping\":{\"input\":{\"offset\":0,\"length\":1},"
+          "\"output\":{\"offset\":1,\"length\":1}},\"sequences\":["
+          "{\"id\":\"one\",\"events\":[" + ev("x", {1}, true, {"y"}) + "]},"
+          "{\"id\":\"two\",\"events\":[" + ev("y", {1}, true, {}, {1}) + "]}]}}");
+    } catch (const NotDisjoint& e) {
+      refused = e.machine == "ND" && e.events == std::vector<std::string>{"y"};
+    }
+    CHECK(refused, "a next-active list into another CES is refused, naming the event");
+  }
+
   std::cout << "store: durable, and a restart closes the checkpoint as shutdown\n";
   {
     const fs::path dir = fs::temp_directory_path() / ("kline-test-" + std::to_string(::getpid()));
@@ -246,7 +448,8 @@ int main() {
       std::string bundle = t.export_bundle({}, 0, {});
       auto nl = bundle.find('\n');
       Json header = json::parse(bundle.substr(0, nl));
-      CHECK(header.at("format").as_string() == "re-kline-bundle/1", "an export is a re-kline-bundle/1");
+      CHECK(header.at("format").as_string() == "re-kline-bundle/2", "an export is a re-kline-bundle/2");
+      CHECK(num(header.at("controls").at("klineMaxSpan")) == 256, "its controls carry klineMaxSpan");
       CHECK(header.at("sha256").as_string() == kline::sha256_hex(bundle.substr(nl + 1)),
             "its sha256 covers the lines after the header");
     }

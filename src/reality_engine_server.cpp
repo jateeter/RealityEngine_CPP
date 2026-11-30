@@ -337,7 +337,14 @@ public:
       const long limit = parse_step(q("limit").value_or("100"));
       if (since < 0 || limit < 0) return http::error_response("since and limit are non-negative integers", 400);
       std::lock_guard<std::mutex> lock(spaceRuntimeMutex);
-      return ok(klines->list(q("outcome"), q("machine"), q("sequence"), since, static_cast<int>(limit)));
+      kline::ListFilter f;
+      f.outcome = q("outcome");
+      f.machine = q("machine");
+      f.sequence = q("sequence");
+      f.kind = q("kind");
+      f.openReason = q("openReason");
+      f.chain = q("chain");
+      return ok(klines->list(f, since, static_cast<int>(limit)));
     });
     server.route("GET", "/api/health", [this](const http::Request&) {
       // The K-line store's budget warnings, when there are any (SURFACE_SPEC
@@ -1103,6 +1110,8 @@ public:
       Machine m;
       try {
         m = load_machine_from_json_string(req.body);
+      } catch (const NotDisjoint& e) {
+        return not_disjoint(e);
       } catch (const std::exception& e) {
         return http::error_response(e.what(), 400);
       }
@@ -1133,6 +1142,8 @@ public:
       Machine m;
       try {
         m = load_machine_from_json_string(req.body, req.pathParams.at("id"));
+      } catch (const NotDisjoint& e) {
+        return not_disjoint(e);
       } catch (const std::exception& e) {
         return http::error_response(e.what(), 400);
       }
@@ -1376,7 +1387,12 @@ public:
       // file replaces the startup machine instead of duplicating it.
       std::string stem = path.stem().string();
       std::transform(stem.begin(), stem.end(), stem.begin(), [](unsigned char c) { return std::isalnum(c) ? static_cast<char>(std::tolower(c)) : '-'; });
-      Machine m = load_machine_from_json_string(raw, "machine-" + stem);
+      Machine m;
+      try {
+        m = load_machine_from_json_string(raw, "machine-" + stem);
+      } catch (const NotDisjoint& e) {
+        return not_disjoint(e);
+      }
       m.sourceFile = path.filename().string();
       std::unique_lock<std::shared_mutex> registryLock(registryMutex);
       std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
@@ -1387,7 +1403,12 @@ public:
       return ok(Json::Object{{"success", true}, {"machine", m.to_json(!machineJsonSummary)}, {"message", "Machine loaded successfully"}});
     });
     server.route("POST", "/api/machines/json/import", [this](const http::Request& req) {
-      Machine m = load_machine_from_json_string(req.body);
+      Machine m;
+      try {
+        m = load_machine_from_json_string(req.body);
+      } catch (const NotDisjoint& e) {
+        return not_disjoint(e);
+      }
       std::unique_lock<std::shared_mutex> registryLock(registryMutex);
       std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
       add_machine(m);
@@ -1820,6 +1841,14 @@ private:
   }
   // A clone changes only through recycle: PUT, PATCH or DELETE on one would
   // leave its block held by a machine that no longer exists.
+  // SURFACE_SPEC "CESs are disjoint": nothing is interned.
+  static http::Response not_disjoint(const NotDisjoint& e) {
+    Json::Array events;
+    for (const auto& x : e.events) events.emplace_back(x);
+    http::Response r = ok(Json::Object{{"error", "CESs are not disjoint"}, {"machine", e.machine}, {"events", events}});
+    r.status = 422;
+    return r;
+  }
   static http::Response clone_refused() {
     return http::error_response("a clone changes only through POST /api/engine/recycle/machine/:cloneId", 409);
   }
@@ -2409,7 +2438,12 @@ private:
       arbitrationSteps.clear();
       completedStep = to;
     }
-    if (klines && klines->controls().capture) klines->on_reset();
+    if (klines && klines->controls().capture) {
+      klines->on_reset();
+      // A restore is a reset for capture; the paths it restored in flight
+      // open `entry` K-lines (SURFACE_SPEC "Windows", openings).
+      klines->set_baseline(spaceRuntime.running_machines());
+    }
     return true;
   }
 
@@ -2644,7 +2678,10 @@ private:
         }
         const bool on = body.at("value").as_bool();
         if (on && !klines->controls().capture) {
-          try { klines->start_capture(); } catch (const std::exception& e) { kline_failed(e); }
+          try {
+            klines->start_capture();
+            klines->set_baseline(spaceRuntime.running_machines());
+          } catch (const std::exception& e) { kline_failed(e); }
         } else if (!on) {
           klines->controls().capture = false;
         }
@@ -2676,6 +2713,23 @@ private:
     controls.push_back(whole_number_control(
         "klineFeedbackHops", 3, 16, [this] { return static_cast<long long>(klines->controls().feedbackHops); },
         [this](long long v) { klines->controls().feedbackHops = static_cast<int>(v); }));
+    {
+      // klineMaxSpan: a whole number in [1, 65536], applied to K-lines that
+      // open after it changes (SURFACE_SPEC "Windows", the span limit).
+      EngineControl span = whole_number_control(
+          "klineMaxSpan", 256, 65536, [this] { return static_cast<long long>(klines->controls().maxSpan); },
+          [this](long long v) { klines->controls().maxSpan = static_cast<int>(v); });
+      auto inner = span.write;
+      span.write = [inner](const Json& body, std::string& error, int& status) {
+        if (body.at("value").is_number() && body.at("value").as_number() < 1) {
+          error = "klineMaxSpan requires a whole-number `value` in [1, 65536]";
+          status = 400;
+          return false;
+        }
+        return inner(body, error, status);
+      };
+      controls.push_back(std::move(span));
+    }
     controls.push_back(whole_number_control(
         "klineStoreMaxBytes", 2147483648LL, 9007199254740991LL, [this] { return klines->controls().storeMaxBytes; },
         [this](long long v) { klines->controls().storeMaxBytes = v; klines->refresh_budget(); }));

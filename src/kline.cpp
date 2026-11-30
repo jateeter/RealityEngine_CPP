@@ -9,6 +9,7 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -198,6 +199,7 @@ void Store::load() {
       seg.sha256 = s.at("sha256").as_string();
       seg.fingerprint = s.at("fingerprint").as_string();
       seg.archived = s.at("archived").as_bool();
+      seg.format = s.at("format").as_string();
       known[seg.name] = seg;
     }
   }
@@ -233,6 +235,8 @@ void Store::load() {
       }
       offset += line.size() + 1;
     }
+    for (const auto& m : metas_)
+      if (m.segment == seg.name && !m.format.empty()) { if (seg.format.empty()) seg.format = m.format; break; }
     segments_.push_back(seg);
   }
   write_index();
@@ -241,12 +245,20 @@ void Store::load() {
 void Store::index_line(const std::string& raw, const std::string& segment, std::uint64_t offset, size_t line) {
   Json j = json::parse(raw);
   const std::string format = j.at("format").as_string();
-  if (format == "re-kline/1") {
+  if (format == "re-kline/1" || format == "re-kline/2") {
     Meta m;
     m.id = j.at("id").as_string();
+    m.format = format;
     m.machine = j.at("focal").at("machine").as_string();
     m.sequence = j.at("focal").at("sequence").as_string();
     m.outcome = j.at("outcome").as_string();
+    // A re-kline/1 record reads as an episode departure that roots its own
+    // chain (SURFACE_SPEC "Record", re-kline/2).
+    m.kind = format == "re-kline/2" ? j.at("kind").as_string("episode") : "episode";
+    m.openReason = format == "re-kline/2" ? j.at("open").at("reason").as_string("departure") : "departure";
+    m.chain = format == "re-kline/2" ? j.at("chain").as_string(m.id) : m.id;
+    for (auto& seg : segments_)
+      if (seg.name == segment && seg.format.empty()) seg.format = format;
     m.closeCommit = static_cast<long long>(j.at("close").at("commit").as_number());
     m.closeStep = static_cast<long>(j.at("close").at("step").as_number());
     m.openStep = static_cast<long>(j.at("open").at("step").as_number());
@@ -272,12 +284,15 @@ void Store::index_line(const std::string& raw, const std::string& segment, std::
   }
 }
 
-Store::Segment& Store::active_segment(const std::string& fingerprint, long long commit) {
+Store::Segment& Store::active_segment(const std::string& fingerprint, long long commit, const std::string& format) {
   if (!segments_.empty()) {
     Segment& last = segments_.back();
     if (!last.sealed) {
       const bool otherCorpus = !last.fingerprint.empty() && last.fingerprint != fingerprint && last.bytes > 0;
-      if (!otherCorpus && last.bytes < kSealBytes) {
+      // A store writes one K-line format per segment: a change seals it, as a
+      // fingerprint change does (SURFACE_SPEC "Record", re-kline/2).
+      const bool otherFormat = !format.empty() && !last.format.empty() && last.format != format;
+      if (!otherCorpus && !otherFormat && last.bytes < kSealBytes) {
         if (last.fingerprint.empty()) last.fingerprint = fingerprint;
         return last;
       }
@@ -301,7 +316,12 @@ void Store::seal(Segment& s) {
 
 void Store::append(const std::vector<Json>& lines, const std::string& fingerprint, long long commit) {
   if (lines.empty()) return;
-  Segment& seg = active_segment(fingerprint, commit);
+  std::string format;
+  for (const auto& l : lines) {
+    const std::string f = l.at("format").as_string();
+    if (f == "re-kline/1" || f == "re-kline/2") { format = f; break; }
+  }
+  Segment& seg = active_segment(fingerprint, commit, format);
   std::string bytes;
   std::vector<std::pair<std::string, std::uint64_t>> raws;
   std::uint64_t offset = seg.bytes;
@@ -387,9 +407,13 @@ std::optional<Json> Store::record(const std::string& id) const {
 }
 
 Json Store::stats(const Controls& controls) const {
-  Json::Object byOutcome, byMachine;
+  Json::Object byOutcome, byMachine, byOpenReason, byKind;
   for (const auto& m : metas_) {
     byOutcome[m.outcome] = byOutcome[m.outcome].as_number() + 1;
+    if (!m.format.empty()) {  // a K-line, not a composition record
+      byOpenReason[m.openReason] = byOpenReason[m.openReason].as_number() + 1;
+      byKind[m.kind] = byKind[m.kind].as_number() + 1;
+    }
     Json& per = byMachine[m.machine];
     if (!per.is_object()) per = Json::Object{};
     per.object()[m.outcome] = per.object()[m.outcome].as_number() + 1;
@@ -400,6 +424,7 @@ Json Store::stats(const Controls& controls) const {
   Json::Array warns;
   for (const auto& w : warnings(controls)) warns.emplace_back(w);
   return Json::Object{{"byOutcome", byOutcome}, {"byMachine", byMachine},
+                      {"byOpenReason", byOpenReason}, {"byKind", byKind},
                       {"segments", static_cast<double>(live)}, {"bytes", static_cast<double>(bytes)},
                       {"budget", static_cast<double>(controls.storeMaxBytes)}, {"warnings", warns}};
 }
@@ -482,6 +507,7 @@ void Store::write_manifest() const {
   for (const auto& s : segments_)
     segs.push_back(Json::Object{{"segment", s.name}, {"sealed", s.sealed}, {"exported", s.exported},
                                 {"sha256", s.sha256}, {"fingerprint", s.fingerprint}, {"archived", s.archived},
+                                {"format", s.format},
                                 {"bytes", static_cast<double>(s.bytes)}});
   write_durable(dir_ / "manifest.json", jcs(Json::Object{{"segments", segs}}) + "\n");
 }
@@ -619,6 +645,75 @@ std::vector<std::string> Tracker::open_ids() const {
   return out;
 }
 
+void Tracker::set_baseline(const std::map<std::string, Machine>& running) {
+  baseline_.clear();
+  current_.clear();
+  for (const auto& [_, m] : running) baseline_[m.name] = actives_of(m);
+  baselineSet_ = true;
+}
+
+bool Tracker::downstream(const Chain& c, const std::string& from, const std::string& to) const {
+  if (from == to) return false;
+  std::set<std::string> seen{from};
+  std::vector<std::string> frontier{from};
+  while (!frontier.empty()) {
+    std::vector<std::string> next;
+    for (const auto& f : frontier)
+      for (const auto& [a, b] : c.edges)
+        if (a == f && !seen.count(b)) {
+          if (b == to) return true;
+          seen.insert(b);
+          next.push_back(b);
+        }
+    frontier = std::move(next);
+  }
+  return false;
+}
+
+void Tracker::drop_dead_chains() {
+  std::set<std::string> live;
+  for (const auto& kl : open_) live.insert(kl.id);
+  for (const auto& s : sustain_) live.insert(s.id);
+  std::set<std::string> keepChains;
+  for (const auto& c : carries_) if (!c.chain.empty()) keepChains.insert(c.chain);
+  for (auto it = memberOf_.begin(); it != memberOf_.end();) {
+    if (live.count(it->first)) { keepChains.insert(it->second); ++it; }
+    else it = memberOf_.erase(it);
+  }
+  for (auto it = chains_.begin(); it != chains_.end();) {
+    if (keepChains.count(it->first)) ++it;
+    else it = chains_.erase(it);
+  }
+}
+
+namespace {
+
+std::map<int, double> cells_in(const TrajectoryEntry& e, const RegionMapping& r) {
+  std::map<int, double> out;
+  for (const auto& c : e.nonZero)
+    if (c.index >= r.offset && c.index < r.offset + r.length) out[c.index] = c.value;
+  return out;
+}
+
+long deviation(const std::map<int, double>& now, const std::map<int, double>& rest) {
+  long d = 0;
+  for (const auto& [i, v] : now) {
+    auto it = rest.find(i);
+    if (it == rest.end() || it->second != v) ++d;
+  }
+  for (const auto& [i, _] : rest)
+    if (!now.count(i)) ++d;
+  return d;
+}
+
+int rank_of(const std::string& reason) {
+  if (reason == "continuation" || reason == "feedback") return 0;
+  if (reason == "entry") return 1;
+  return 3;
+}
+
+}  // namespace
+
 void Tracker::on_step(const StepView& v) {
   if (!controls_.capture || !v.simulation || !v.running) return;
   const SimulationStep& sim = *v.simulation;
@@ -634,9 +729,10 @@ void Tracker::on_step(const StepView& v) {
     auto it = running.find(id);
     if (it != running.end()) results[it->second.name] = &r;
   }
-  if (ring_.empty() && current_.empty()) {
+  if (ring_.empty() && current_.empty() && !baselineSet_) {
     for (const auto& [name, m] : byName) baseline_[name] = initial_actives(*m);
   }
+  baselineSet_ = false;
 
   // ── The step record (pushed now: closes this step read it) ──
   StepRecord rec;
@@ -645,6 +741,7 @@ void Tracker::on_step(const StepView& v) {
   if (v.isre) rec.isre = *v.isre;
   if (v.osre) rec.osre = *v.osre;
   for (const auto& op : sim.mergeBatch) rec.ops.push_back({op.machineName, op.region, op.values, op.sequenceIds});
+  std::map<std::string, std::vector<ActiveEntry>> beforeOf;  // active(before k), per machine
   for (const auto& [name, m] : byName) {
     if (m->perceptualMapping)
       rec.regions[name] = {m->perceptualMapping->input, std::optional<RegionMapping>(m->perceptualMapping->output)};
@@ -652,13 +749,50 @@ void Tracker::on_step(const StepView& v) {
     auto prev = current_.find(name);
     const std::vector<ActiveEntry>& before = prev != current_.end() ? prev->second
                                              : (baseline_.count(name) ? baseline_[name] : initial_actives(*m));
+    beforeOf[name] = before;
     if (!(now == before)) rec.changed[name] = now;
     current_[name] = std::move(now);
   }
 
+  // ── Feeds (reading 4): who fed each machine at k, from step k-1 ──
+  std::set<std::string> liveBefore;
+  for (const auto& kl : open_) liveBefore.insert(kl.id);
+  for (const auto& s : sustain_) liveBefore.insert(s.id);
+  struct Feeder { std::string id, machine, sequence; long openStep; };
+  std::map<std::string, std::vector<Feeder>> fedOf;  // machine -> feeders, record order
+  if (const StepRecord* prev = record_for(k - 1)) {
+    for (const auto& [name, m] : byName) {
+      if (!m->perceptualMapping) continue;
+      const RegionMapping in = m->perceptualMapping->input;
+      std::set<std::string> seenIds;
+      std::vector<Feeder> list;
+      for (const auto& op : prev->ops) {
+        if (op.machine == name || !overlaps(op.region, in)) continue;  // self-feed is no feed
+        for (const auto& sq : op.sequenceIds) {
+          auto a = prev->asserted.find({op.machine, sq});
+          if (a == prev->asserted.end() || !liveBefore.count(a->second) || !seenIds.insert(a->second).second) continue;
+          long openStep = 0;
+          for (const auto& kl : open_) if (kl.id == a->second) openStep = kl.open.step;
+          if (auto c = closed_.find(a->second); c != closed_.end()) openStep = c->second.openStep;
+          list.push_back({a->second, op.machine, sq, openStep});
+        }
+      }
+      std::sort(list.begin(), list.end(), [](const Feeder& x, const Feeder& y) {
+        return std::tie(x.machine, x.sequence, x.openStep, x.id) < std::tie(y.machine, y.sequence, y.openStep, y.id);
+      });
+      if (!list.empty()) fedOf[name] = std::move(list);
+    }
+  }
+  auto feederIds = [&](const std::string& machine) {
+    std::vector<std::string> out;
+    auto it = fedOf.find(machine);
+    if (it != fedOf.end()) for (const auto& f : it->second) out.push_back(f.id);
+    return out;
+  };
+
   // ── Boundaries, per sequence ──
   struct Touch {
-    size_t openIndex = SIZE_MAX;  // into open_ (existing or new)
+    size_t openIndex = SIZE_MAX;  // into open_ (existing) or opened (new)
     bool isNew = false;
     int milestones = 0;
     std::string closeOutcome;     // empty: still open
@@ -668,17 +802,71 @@ void Tracker::on_step(const StepView& v) {
     long sustainThrough = 0;
     std::string machine, sequence;
     long openStep = 0;
+    int rank = 3;
+    std::string activator;
+    std::string joinChain;        // a new K-line's chain, decided now; empty: a new root
+    int carry = -1;               // the continuation or feedback carry its close opens
   };
   std::vector<Touch> touches;
   std::vector<Open> opened;
+  std::vector<Carry> nextCarries;
 
-  // Who held each event before this step: (machine, sequence, event) -> id.
+  // Who held each event before this step: (machine, sequence, event) -> id,
+  // with what this step's carries hold (reading 3).
   std::map<std::tuple<std::string, std::string, std::string>, std::string> holder;
   for (const auto& kl : open_)
     for (const auto& e : kl.held) holder[{kl.machine, kl.sequence, e}] = kl.id;
   for (const auto& s : sustain_) holder[{s.machine, s.sequence, s.event}] = s.id;
 
   std::vector<bool> stillOpen(open_.size(), true);
+  std::vector<Carry> carries = std::move(carries_);
+  carries_.clear();
+
+  auto newOpen = [&](const std::string& name, const Machine* m, const std::string& sid, const std::string& reason,
+                     const std::string& activator) {
+    Open kl;
+    kl.machine = name;
+    kl.sequence = sid;
+    kl.activator = activator;
+    kl.reason = reason;
+    kl.rank = rank_of(reason);
+    kl.maxSpan = controls_.maxSpan;
+    kl.open = stamp(0, k, v.commit);
+    kl.input = m->perceptualMapping ? m->perceptualMapping->input : RegionMapping{};
+    if (m->perceptualMapping) kl.output = m->perceptualMapping->output;
+    if (const StepRecord* r = record_for(k - 1)) {
+      kl.rest = k - 1;
+      kl.restIn = cells_in(r->isre, kl.input);
+      kl.restOut = cells_in(r->osre, kl.output);
+    }
+    kl.focalActiveBefore = actives_json(active_at(name, k - 1));
+    return kl;
+  };
+
+  // Which chain a K-line opening on (machine, sequence) at k joins (reading 11).
+  auto joinOf = [&](const std::string& machine, const std::string& sid) -> std::string {
+    auto it = fedOf.find(machine);
+    if (it == fedOf.end()) return "";
+    std::map<std::string, std::vector<const Feeder*>> byChain;
+    for (const auto& f : it->second) {
+      auto mc = memberOf_.find(f.id);
+      if (mc != memberOf_.end()) byChain[mc->second].push_back(&f);
+    }
+    std::string best;
+    long bestStep = 0;
+    for (const auto& [root, fs] : byChain) {
+      auto c = chains_.find(root);
+      if (c == chains_.end() || c->second.ces.count({machine, sid})) continue;
+      bool returns = false;
+      for (const Feeder* f : fs) if (downstream(c->second, machine, f->machine)) returns = true;
+      if (returns) continue;
+      if (best.empty() || c->second.rootOpenStep < bestStep || (c->second.rootOpenStep == bestStep && root < best)) {
+        best = root;
+        bestStep = c->second.rootOpenStep;
+      }
+    }
+    return best;
+  };
 
   for (const auto& [name, m] : byName) {
     auto rit = results.find(name);
@@ -693,6 +881,7 @@ void Tracker::on_step(const StepView& v) {
       const std::set<std::string> activated(sr->second.activatedVectors.begin(), sr->second.activatedVectors.end());
       const auto& events = seq.event_map();
       auto isActive = [&](const std::string& e) { auto it = events.find(e); return it != events.end() && it->second.is_active(); };
+      auto isInitialEv = [&](const std::string& e) { auto it = events.find(e); return it != events.end() && it->second.isInitial; };
       std::map<std::string, std::string> claimed;  // successor -> K-line id (or "#new")
 
       auto pathEntry = [&](const RealityEvent& ev) {
@@ -706,21 +895,58 @@ void Tracker::on_step(const StepView& v) {
         return p;
       };
 
-      // Existing K-lines of this sequence, older first.
-      std::vector<size_t> mine;
-      for (size_t i = 0; i < open_.size(); ++i)
-        if (open_[i].machine == name && open_[i].sequence == sid) mine.push_back(i);
-      std::sort(mine.begin(), mine.end(), [&](size_t a, size_t b) {
-        if (open_[a].open.step != open_[b].open.step) return open_[a].open.step < open_[b].open.step;
-        return open_[a].activator < open_[b].activator;
+      // 1. Continuations and feedback K-lines of the previous step's closes.
+      size_t firstNew = opened.size();
+      for (auto& c : carries) {
+        if (c.machine != name || c.sequence != sid) continue;
+        Open kl = newOpen(name, m, sid, c.reason, c.held.empty() ? std::string() : *c.held.begin());
+        kl.held = c.held;
+        kl.continues = c.continues;
+        kl.chain = c.chain;
+        kl.fedBy = c.fedBy;
+        opened.push_back(std::move(kl));
+      }
+      // 2. Entries: a non-initial event active before k that no K-line holds.
+      std::set<std::string> carriedHeld;
+      for (size_t i = firstNew; i < opened.size(); ++i) carriedHeld.insert(opened[i].held.begin(), opened[i].held.end());
+      for (const auto& a : beforeOf[name]) {
+        if (a.sequence != sid || isInitialEv(a.event) || !events.count(a.event)) continue;
+        if (holder.count({name, sid, a.event}) || carriedHeld.count(a.event)) continue;
+        Open kl = newOpen(name, m, sid, "entry", a.event);
+        kl.held.insert(a.event);
+        carriedHeld.insert(a.event);
+        opened.push_back(std::move(kl));
+      }
+      std::stable_sort(opened.begin() + static_cast<long>(firstNew), opened.end(), [](const Open& a, const Open& b) {
+        return std::tie(a.rank, a.activator) < std::tie(b.rank, b.activator);
       });
-      for (size_t i : mine) {
-        Open& kl = open_[i];
+      // What a K-line held before this step's advance: a held initial event's
+      // match advances it, and opens no departure.
+      std::set<std::string> preHeld = carriedHeld;
+      for (const auto& [key, _] : holder)
+        if (std::get<0>(key) == name && std::get<1>(key) == sid) preHeld.insert(std::get<2>(key));
+
+      // 3. Advance and close every held K-line, older first.
+      struct Ref { bool isNew; size_t i; };
+      std::vector<Ref> mine;
+      for (size_t i = 0; i < open_.size(); ++i)
+        if (open_[i].machine == name && open_[i].sequence == sid) mine.push_back({false, i});
+      std::sort(mine.begin(), mine.end(), [&](const Ref& a, const Ref& b) {
+        const Open& x = open_[a.i];
+        const Open& y = open_[b.i];
+        return std::tie(x.open.step, x.rank, x.activator) < std::tie(y.open.step, y.rank, y.activator);
+      });
+      for (size_t i = firstNew; i < opened.size(); ++i) mine.push_back({true, i});
+      for (const Ref& ref : mine) {
+        Open& kl = ref.isNew ? opened[ref.i] : open_[ref.i];
         Touch t;
-        t.openIndex = i;
+        t.openIndex = ref.i;
+        t.isNew = ref.isNew;
         t.machine = name;
         t.sequence = sid;
         t.openStep = kl.open.step;
+        t.rank = kl.rank;
+        t.activator = kl.activator;
         std::set<std::string> next;
         std::string completedBy;
         std::string firstFailed;
@@ -736,14 +962,24 @@ void Tracker::on_step(const StepView& v) {
               continue;
             }
             for (const auto& n : ev.next_vector_ids()) {
-              if (n == e) {  // a dwell: re-activated, still this K-line's
-                if (isActive(n)) next.insert(n);
+              if (n == e) {
+                if (ev.isInitial) continue;  // an initial event that lists itself: no re-entry
+                if (isActive(n)) next.insert(n);  // a dwell: re-activated, still this K-line's
                 continue;
               }
-              if (activated.count(n)) {
+              if (activated.count(n) || isInitialEv(n)) {
+                // A successor this K-line activated, or an initial event it
+                // re-enters (held, though nothing is activated).
                 auto c = claimed.find(n);
-                if (c == claimed.end()) { claimed[n] = kl.id; next.insert(n); }
-                else if (kl.refusedBy.empty()) kl.refusedBy = c->second;
+                auto h = holder.find({name, sid, n});
+                if (c != claimed.end() && c->second != kl.id) {
+                  if (kl.refusedBy.empty()) kl.refusedBy = c->second;
+                } else if (!activated.count(n) && h != holder.end() && h->second != kl.id) {
+                  if (kl.refusedBy.empty()) kl.refusedBy = h->second;
+                } else {
+                  claimed[n] = ref.isNew ? "#new:" + std::to_string(ref.i) : kl.id;
+                  next.insert(n);
+                }
               } else {
                 auto h = holder.find({name, sid, n});
                 if (h != holder.end() && h->second != kl.id) {
@@ -772,9 +1008,31 @@ void Tracker::on_step(const StepView& v) {
             const std::string e = firstFailed.empty() ? *kl.held.begin() : firstFailed;
             t.difference = difference_of(events.at(e), input, inRegion);
           }
+        } else {
+          // fed-back: a member of its chain, downstream of this machine, fed it.
+          const std::string root = ref.isNew ? kl.chain : (memberOf_.count(kl.id) ? memberOf_.at(kl.id) : "");
+          std::vector<std::string> feeders;
+          if (!root.empty() && chains_.count(root)) {
+            const Chain& c = chains_.at(root);
+            auto it = fedOf.find(name);
+            if (it != fedOf.end())
+              for (const auto& f : it->second) {
+                auto mc = memberOf_.find(f.id);
+                if (mc != memberOf_.end() && mc->second == root && downstream(c, name, f.machine)) feeders.push_back(f.id);
+              }
+          }
+          if (!feeders.empty()) {
+            t.closeOutcome = "fed-back";
+            t.carry = static_cast<int>(nextCarries.size());
+            nextCarries.push_back({name, sid, "feedback", "", "", next, feeders});
+          } else if (k - kl.open.step + 1 >= kl.maxSpan) {
+            t.closeOutcome = "windowed";
+            t.carry = static_cast<int>(nextCarries.size());
+            nextCarries.push_back({name, sid, "continuation", "", root, next, {}});
+          }
         }
         kl.held = std::move(next);
-        if (!t.closeOutcome.empty()) stillOpen[i] = false;
+        if (!ref.isNew && !t.closeOutcome.empty()) stillOpen[ref.i] = false;
         touches.push_back(std::move(t));
       }
 
@@ -796,26 +1054,26 @@ void Tracker::on_step(const StepView& v) {
         }
       }
 
-      // A departure: the initial event matched.
+      // 4. Departures: an initial event no K-line holds matched.
+      std::set<std::string> heldNow;
+      for (const auto& kl : open_) if (kl.machine == name && kl.sequence == sid) heldNow.insert(kl.held.begin(), kl.held.end());
+      for (size_t i = firstNew; i < opened.size(); ++i) heldNow.insert(opened[i].held.begin(), opened[i].held.end());
       for (const auto& [eid, ev] : events) {
         if (!ev.isInitial || !matched.count(eid)) continue;
+        if (preHeld.count(eid)) continue;  // held before this step: it advanced that K-line
         bool sustaining = false;
         for (const auto& s : sustain_)
           if (s.machine == name && s.sequence == sid && s.event == eid && s.through == k) sustaining = true;
         if (sustaining) continue;
-        Open kl;
-        kl.machine = name;
-        kl.sequence = sid;
-        kl.activator = eid;
-        kl.open = stamp(0, k, v.commit);
-        kl.input = inRegion;
-        if (m->perceptualMapping) kl.output = m->perceptualMapping->output;
+        Open kl = newOpen(name, m, sid, "departure", eid);
         kl.path.push_back(pathEntry(ev));
         Touch t;
         t.isNew = true;
         t.machine = name;
         t.sequence = sid;
         t.openStep = k;
+        t.rank = 3;
+        t.activator = eid;
         if (kl.path.back().milestone) ++t.milestones;
         if (ev.next_vector_ids().empty()) {
           t.closeOutcome = "completed";  // a one-event sequence opens and completes
@@ -824,15 +1082,13 @@ void Tracker::on_step(const StepView& v) {
         } else {
           for (const auto& n : ev.next_vector_ids()) {
             if (n == eid) continue;  // an initial event that lists itself
-            if (activated.count(n) && !claimed.count(n)) {
+            if ((activated.count(n) || (isInitialEv(n) && !heldNow.count(n))) && !claimed.count(n)) {
               claimed[n] = "#new";
               kl.held.insert(n);
             }
           }
           if (kl.held.empty()) continue;  // no successor activated: no departure
         }
-        // Its focal start state is the list after k-1.
-        kl.focalActiveBefore = actives_json(active_at(name, k - 1));
         t.openIndex = opened.size();
         opened.push_back(std::move(kl));
         touches.push_back(std::move(t));
@@ -842,15 +1098,36 @@ void Tracker::on_step(const StepView& v) {
   sustain_.erase(std::remove_if(sustain_.begin(), sustain_.end(), [](const Sustain& s) { return s.through < 0; }),
                  sustain_.end());
 
+  // Chains of the new K-lines (reading 11), decided against the chains as
+  // they stood before this step.
+  for (auto& t : touches) {
+    if (!t.isNew || !t.sustainEndOf.empty()) continue;
+    Open& kl = opened[t.openIndex];
+    if (kl.reason == "departure" || kl.reason == "entry") {
+      kl.fedBy = feederIds(kl.machine);
+      t.joinChain = joinOf(kl.machine, kl.sequence);
+    } else if (kl.reason == "continuation") {
+      t.joinChain = kl.chain;
+    }
+  }
+
   ring_.push_back(std::move(rec));
   StepRecord& now = ring_.back();
 
+  // 5. Interest: step k on every K-line whose span covers it.
+  auto addInterest = [&](Open& kl) {
+    ++kl.histIsre[deviation(cells_in(now.isre, kl.input), kl.restIn)];
+    ++kl.histOsre[deviation(cells_in(now.osre, kl.output), kl.restOut)];
+  };
+  for (auto& t : touches) {
+    if (!t.sustainEndOf.empty()) continue;
+    addInterest(t.isNew ? opened[t.openIndex] : open_[t.openIndex]);
+  }
+
   // ── Ticks, in record order ──
-  std::sort(touches.begin(), touches.end(), [](const Touch& a, const Touch& b) {
-    if (a.machine != b.machine) return a.machine < b.machine;
-    if (a.sequence != b.sequence) return a.sequence < b.sequence;
-    if (a.openStep != b.openStep) return a.openStep < b.openStep;
-    return a.isNew < b.isNew;
+  std::stable_sort(touches.begin(), touches.end(), [](const Touch& a, const Touch& b) {
+    return std::tie(a.machine, a.sequence, a.openStep, a.rank, a.activator) <
+           std::tie(b.machine, b.sequence, b.openStep, b.rank, b.activator);
   });
   std::vector<Json> lines;
   auto refOpen = [&](const Touch& t) -> Open& { return t.isNew ? opened[t.openIndex] : open_[t.openIndex]; };
@@ -866,6 +1143,27 @@ void Tracker::on_step(const StepView& v) {
     if (t.isNew) {
       kl.open.lamport = tick_();
       kl.id = instance_ + ":" + std::to_string(kl.open.lamport);
+      // Its chain: joined, carried on, or rooted by itself.
+      if (!t.joinChain.empty() && chains_.count(t.joinChain)) {
+        Chain& c = chains_.at(t.joinChain);
+        kl.chain = t.joinChain;
+        c.ces.insert({kl.machine, kl.sequence});
+        c.machines.insert(kl.machine);
+        if (kl.reason != "continuation")
+          for (const auto& f : fedOf[kl.machine])
+            if (memberOf_.count(f.id) && memberOf_.at(f.id) == t.joinChain) c.edges.insert({f.machine, kl.machine});
+      } else {
+        kl.chain = kl.id;
+        Chain c;
+        c.root = kl.id;
+        c.rootOpenStep = k;
+        c.ces.insert({kl.machine, kl.sequence});
+        c.machines.insert(kl.machine);
+        chains_[kl.id] = std::move(c);
+      }
+      memberOf_[kl.id] = kl.chain;
+    } else if (kl.chain.empty()) {
+      kl.chain = memberOf_.count(kl.id) ? memberOf_.at(kl.id) : kl.id;
     }
     for (int i = 0; i < t.milestones; ++i) tick_();
     // The pair of this step, projected onto the focal machine (shutdown record).
@@ -889,11 +1187,19 @@ void Tracker::on_step(const StepView& v) {
           if (s.id.empty() && s.machine == kl.machine && s.sequence == kl.sequence) { s.id = kl.id; break; }
       }
       closed_[kl.id] = {kl.machine, kl.sequence, kl.open.step, k};
+      // A K-line refused by one that opened on this step names it by its id,
+      // assigned already: the claimer comes first in record order.
+      if (t.subsumedBy.rfind("#new:", 0) == 0) t.subsumedBy = opened[std::stoul(t.subsumedBy.substr(5))].id;
       lines.push_back(build_record(kl, t.closeOutcome, nullptr, close, t.difference, t.subsumedBy,
                                    t.sustainThrough, true));
+      if (t.carry >= 0) {
+        Carry& c = nextCarries[static_cast<size_t>(t.carry)];
+        c.continues = kl.id;
+        if (c.reason == "continuation") c.chain = kl.chain;
+      }
     }
   }
-  // What asserted this step: contributor searches at later steps read it.
+  // What asserted this step: contributor and feed searches at later steps read it.
   for (auto& t : touches) {
     if (!t.sustainEndOf.empty()) continue;
     Open& kl = refOpen(t);
@@ -906,8 +1212,10 @@ void Tracker::on_step(const StepView& v) {
   std::vector<Open> keep;
   for (size_t i = 0; i < open_.size(); ++i) if (stillOpen[i]) keep.push_back(std::move(open_[i]));
   for (auto& t : touches)
-    if (t.isNew && t.closeOutcome.empty()) keep.push_back(std::move(opened[t.openIndex]));
+    if (t.isNew && t.sustainEndOf.empty() && t.closeOutcome.empty()) keep.push_back(std::move(opened[t.openIndex]));
   open_ = std::move(keep);
+  carries_ = std::move(nextCarries);
+  drop_dead_chains();
 
   lastStep_ = k;
   lastCommit_ = v.commit;
@@ -1036,14 +1344,31 @@ Json Tracker::build_record(const Open& k, const std::string& outcome, const Json
   Json::Array scopeJson;
   for (const auto& s : scope) scopeJson.emplace_back(s);
   const bool completed = outcome == "completed";
-  return Json::Object{
-    {"format", "re-kline/1"},
+  Json open = k.open.json();
+  open.object()["reason"] = k.reason;
+  auto histogram = [](const std::map<long, long>& h) {
+    Json::Array out;
+    for (const auto& [d, steps] : h) out.push_back(Json::Array{static_cast<double>(d), static_cast<double>(steps)});
+    return out;
+  };
+  Json::Array fedBy;
+  for (const auto& f : k.fedBy) fedBy.emplace_back(f);
+  Json rec = Json::Object{
+    {"format", "re-kline/2"},
     {"id", k.id},
+    {"kind", "episode"},
     {"corpus", Json::Object{{"algorithm", "sha256/resident-declared-v1"}, {"fingerprint", fingerprint_}}},
     {"focal", Json::Object{{"machine", k.machine}, {"sequence", k.sequence}}},
     {"outcome", outcome},
     {"reason", reason},
-    {"open", k.open.json()},
+    {"open", open},
+    {"chain", k.chain.empty() ? k.id : k.chain},
+    {"fedBy", fedBy},
+    {"continues", k.continues.empty() ? Json(nullptr) : Json(k.continues)},
+    {"episodes", Json::Array{}},
+    {"interest", Json::Object{{"rest", k.rest < 0 ? Json(nullptr) : Json(static_cast<double>(k.rest))},
+                              {"isre", histogram(k.histIsre)}, {"osre", histogram(k.histOsre)}}},
+    {"window", Json::Object{{"maxSpan", static_cast<double>(k.maxSpan)}, {"quietSteps", nullptr}}},
     {"close", close.json()},
     {"path", path},
     {"difference", difference},
@@ -1057,6 +1382,69 @@ Json Tracker::build_record(const Open& k, const std::string& outcome, const Json
     {"activeAfter", activeAfter},
     {"pairs", pairs},
     {"outputs", out}};
+  fold_runs(rec);
+  return rec;
+}
+
+namespace {
+
+// A pair as a run compares it: its step number removed, inside its entries too.
+std::string pair_key(Json p) {
+  p.object().erase("stepNumber");
+  p.object().erase("repeat");
+  for (const char* side : {"isre", "osre"})
+    if (p.at(side).is_object()) p.object()[side].object().erase("stepNumber");
+  return jcs(p);
+}
+
+}  // namespace
+
+void fold_runs(Json& record) {
+  // Path entries by step, in order; each step's group is compared whole.
+  std::map<long, Json::Array> groups;
+  for (const auto& e : record.at("path").array()) {
+    Json x = e;
+    x.object().erase("repeat");
+    groups[static_cast<long>(x.at("step").as_number())].push_back(x);
+  }
+  auto group_key = [&](long step) {
+    Json::Array g;
+    auto it = groups.find(step);
+    if (it != groups.end())
+      for (Json x : it->second) { x.object().erase("step"); g.push_back(x); }
+    return jcs(Json(g));
+  };
+  Json::Array pairsOut, pathOut;
+  std::map<long, long> repeatOf;  // run's first step -> repeat
+  long runStart = -1, prevStep = -2;
+  std::string prevKey;
+  bool prevEmpty = true;
+  std::set<long> folded;
+  for (Json p : record.at("pairs").array()) {
+    const long s = static_cast<long>(p.at("stepNumber").as_number());
+    const bool empty = !groups.count(s);
+    const std::string key = group_key(s) + "|" + pair_key(p);
+    if (runStart >= 0 && s == prevStep + 1 && key == prevKey && empty == prevEmpty) {
+      ++repeatOf[runStart];
+      folded.insert(s);
+      pairsOut.back().object()["repeat"] = static_cast<double>(repeatOf[runStart]);
+    } else {
+      runStart = s;
+      repeatOf[s] = 0;
+      p.object()["repeat"] = 0.0;
+      pairsOut.push_back(p);
+    }
+    prevStep = s;
+    prevKey = key;
+    prevEmpty = empty;
+  }
+  for (auto& [step, entries] : groups) {
+    if (folded.count(step)) continue;
+    const double r = repeatOf.count(step) ? static_cast<double>(repeatOf[step]) : 0.0;
+    for (auto e : entries) { e.object()["repeat"] = r; pathOut.push_back(e); }
+  }
+  record.object()["pairs"] = pairsOut;
+  record.object()["path"] = pathOut;
 }
 
 void Tracker::on_reset() {
@@ -1079,10 +1467,14 @@ void Tracker::on_reset() {
                                  {"at", stamp(tick_(), lastStep_ < 0 ? 0 : lastStep_, lastCommit_).json()}});
   open_.clear();
   sustain_.clear();
+  carries_.clear();
+  chains_.clear();
+  memberOf_.clear();
   persist_step(lines);
   ring_.clear();
   baseline_.clear();
   current_.clear();
+  baselineSet_ = false;
   lastStep_ = -1;
 }
 
@@ -1109,9 +1501,33 @@ void Tracker::on_machine_removed(const std::string& machineName) {
                                  {"at", stamp(tick_(), lastStep_ < 0 ? 0 : lastStep_, lastCommit_).json()}});
   }
   sustain_ = std::move(sk);
+  carries_.erase(std::remove_if(carries_.begin(), carries_.end(),
+                                [&](const Carry& c) { return c.machine == machineName; }),
+                 carries_.end());
+  drop_dead_chains();
   current_.erase(machineName);
   persist_step(lines);
 }
+
+namespace {
+
+Json strings_json(const std::vector<std::string>& v) {
+  Json::Array a;
+  for (const auto& x : v) a.emplace_back(x);
+  return a;
+}
+Json cells_json(const std::map<int, double>& m) {
+  Json::Array a;
+  for (const auto& [i, x] : m) a.push_back(Json::Array{static_cast<double>(i), x});
+  return a;
+}
+Json hist_json(const std::map<long, long>& m) {
+  Json::Array a;
+  for (const auto& [d, n] : m) a.push_back(Json::Array{static_cast<double>(d), static_cast<double>(n)});
+  return a;
+}
+
+}  // namespace
 
 Json Tracker::checkpoint_json() const {
   Json::Array open;
@@ -1127,13 +1543,18 @@ Json Tracker::checkpoint_json() const {
       {"focalPairs", kl.focalPairs}, {"focalActiveBefore", kl.focalActiveBefore},
       {"focalActiveAfter", actives_json(current_.count(kl.machine) ? current_.at(kl.machine) : std::vector<ActiveEntry>{})},
       {"input", Json::Object{{"offset", static_cast<double>(kl.input.offset)}, {"length", static_cast<double>(kl.input.length)}}},
-      {"output", Json::Object{{"offset", static_cast<double>(kl.output.offset)}, {"length", static_cast<double>(kl.output.length)}}}});
+      {"output", Json::Object{{"offset", static_cast<double>(kl.output.offset)}, {"length", static_cast<double>(kl.output.length)}}},
+      {"reason", kl.reason}, {"rank", static_cast<double>(kl.rank)},
+      {"continues", kl.continues}, {"chain", kl.chain.empty() ? kl.id : kl.chain}, {"fedBy", strings_json(kl.fedBy)},
+      {"maxSpan", static_cast<double>(kl.maxSpan)}, {"rest", static_cast<double>(kl.rest)},
+      {"restIn", cells_json(kl.restIn)}, {"restOut", cells_json(kl.restOut)},
+      {"histIsre", hist_json(kl.histIsre)}, {"histOsre", hist_json(kl.histOsre)}});
   }
   Json::Array sustains;
   for (const auto& s : sustain_)
     sustains.push_back(Json::Object{{"id", s.id}, {"machine", s.machine}, {"sequence", s.sequence},
                                     {"event", s.event}, {"through", static_cast<double>(s.through)}});
-  return Json::Object{{"format", "re-kline-open/1"}, {"step", static_cast<double>(lastStep_)},
+  return Json::Object{{"format", "re-kline-open/2"}, {"step", static_cast<double>(lastStep_)},
                       {"commit", static_cast<double>(lastCommit_)}, {"fingerprint", fingerprint_},
                       {"open", open}, {"sustain", sustains}};
 }
@@ -1165,6 +1586,17 @@ void Tracker::recover() {
                          p.at("milestone").as_bool(), p.at("outputs")});
     kl.focalPairs = o.at("focalPairs");
     kl.focalActiveBefore = o.at("focalActiveBefore");
+    // re-kline/2's window state; a re-kline-open/1 checkpoint has none.
+    if (o.at("reason").is_string()) kl.reason = o.at("reason").as_string();
+    if (o.at("continues").is_string()) kl.continues = o.at("continues").as_string();
+    if (o.at("chain").is_string()) kl.chain = o.at("chain").as_string();
+    for (const auto& f : o.at("fedBy").is_array() ? o.at("fedBy").array() : Json::Array{}) kl.fedBy.push_back(f.as_string());
+    if (o.at("maxSpan").is_number()) kl.maxSpan = static_cast<int>(o.at("maxSpan").as_number());
+    if (o.at("rest").is_number()) kl.rest = static_cast<long>(o.at("rest").as_number());
+    for (const auto& h : o.at("histIsre").is_array() ? o.at("histIsre").array() : Json::Array{})
+      kl.histIsre[static_cast<long>(h.array()[0].as_number())] = static_cast<long>(h.array()[1].as_number());
+    for (const auto& h : o.at("histOsre").is_array() ? o.at("histOsre").array() : Json::Array{})
+      kl.histOsre[static_cast<long>(h.array()[0].as_number())] = static_cast<long>(h.array()[1].as_number());
     const Stamp close = stamp(tick_(), step, commit);
     Json rec = build_record(kl, "interrupted", "shutdown", close, nullptr, "", step, false);
     rec.object()["activeAfter"] = o.at("focalActiveAfter");
@@ -1185,6 +1617,10 @@ void Tracker::recover() {
 void Tracker::start_capture() {
   open_.clear();
   sustain_.clear();
+  carries_.clear();
+  chains_.clear();
+  memberOf_.clear();
+  baselineSet_ = false;
   closed_.clear();
   ring_.clear();
   baseline_.clear();
@@ -1231,13 +1667,24 @@ Json Tracker::open_json() const {
 
 Json Tracker::list(const std::optional<std::string>& outcome, const std::optional<std::string>& machine,
                    const std::optional<std::string>& sequence, long long since, int limit) const {
+  ListFilter f;
+  f.outcome = outcome;
+  f.machine = machine;
+  f.sequence = sequence;
+  return list(f, since, limit);
+}
+
+Json Tracker::list(const ListFilter& f, long long since, int limit) const {
   limit = std::clamp(limit <= 0 ? 100 : limit, 1, 1000);
   std::vector<const Store::Meta*> sel;
   for (const auto& m : store_.records()) {
     if (m.closeCommit < since) continue;
-    if (outcome && m.outcome != *outcome) continue;
-    if (machine && m.machine != *machine) continue;
-    if (sequence && m.sequence != *sequence) continue;
+    if (f.outcome && m.outcome != *f.outcome) continue;
+    if (f.machine && m.machine != *f.machine) continue;
+    if (f.sequence && m.sequence != *f.sequence) continue;
+    if (f.kind && m.kind != *f.kind) continue;
+    if (f.openReason && m.openReason != *f.openReason) continue;
+    if (f.chain && m.chain != *f.chain) continue;
     sel.push_back(&m);
   }
   // A page holds whole commits: it stops before the commit that would cross
@@ -1271,22 +1718,30 @@ std::string Tracker::export_bundle(const std::set<std::string>& outcomes, long l
   std::string body;
   size_t count = 0;
   std::set<std::string> segments;
+  // One record format per bundle: an export that spans the format change
+  // stops at it (reading 13), and the next carries on from there.
+  std::string format;
   for (const auto& m : store_.records()) {
     if (m.closeCommit < since) continue;
     if (!outcomes.empty() && !outcomes.count(m.outcome)) continue;
     if (!machines.empty() && !machines.count(m.machine)) continue;
+    if (format.empty()) format = m.format;
+    else if (m.format != format) break;
     body += store_.raw_at(m) + "\n";
     ++count;
     for (const auto& e : store_.raw_events(m.id)) { body += e + "\n"; ++count; }
     segments.insert(m.segment);
   }
+  const bool v1 = format == "re-kline/1";
+  Json::Object ctl{{"klineCapture", controls_.capture},
+                   {"klineFeedbackHops", static_cast<double>(controls_.feedbackHops)},
+                   {"klineStoreMaxBytes", static_cast<double>(controls_.storeMaxBytes)}};
+  if (!v1) ctl["klineMaxSpan"] = static_cast<double>(controls_.maxSpan);
   Json header = Json::Object{
-    {"format", "re-kline-bundle/1"},
+    {"format", v1 ? "re-kline-bundle/1" : "re-kline-bundle/2"},
     {"source", Json::Object{{"instance", instance_}}},
     {"corpus", Json::Object{{"algorithm", "sha256/resident-declared-v1"}, {"fingerprint", fingerprint_}}},
-    {"controls", Json::Object{{"klineCapture", controls_.capture},
-                              {"klineFeedbackHops", static_cast<double>(controls_.feedbackHops)},
-                              {"klineStoreMaxBytes", static_cast<double>(controls_.storeMaxBytes)}}},
+    {"controls", ctl},
     {"count", static_cast<double>(count)},
     {"sha256", sha256_hex(body)}};
   store_.mark_exported(segments);

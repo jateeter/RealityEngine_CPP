@@ -162,17 +162,25 @@ K-lines (RealityEngine_CI#603, #178) are captured in `src/kline.cpp`
 (`include/reality/kline.hpp`) at the step completion point, beside arbitration
 retention: the tracker observes each committed step's sequence results and the
 running machines' active events, never re-deriving the transition rule, and
-appends closed K-lines (`re-kline/1`) and `sustain-end` events to the instance's
+appends closed K-lines (`re-kline/2`, SURFACE_SPEC "Windows" phase 1 and its
+"Readings that pin the rules", RealityEngine_CI#911) and `sustain-end` events to the instance's
 store, `<INSTANCE_KLINE_DIR>/<uuid>/` (default the clock dir's sibling
 `klines/`), fsynced before the completion is published, with the open table
 checkpointed in `open.json`. A minted UUID keeps K-lines in memory only. The
 controls `klineCapture` (default `false` until the PE half lands; owner,
-2026-11-26), `klineFeedbackHops` and `klineStoreMaxBytes` are on
+2026-11-26), `klineFeedbackHops`, `klineMaxSpan` (default 256, in [1, 65536],
+applied at open) and `klineStoreMaxBytes` are on
 `/api/engine/config`, as on LSP and Scala; `RE_KLINE_CAPTURE=1` sets capture's
 initial value. Turning capture off leaves the store untouched; turning it on
 closes what the checkpoint holds first. The routes (`/api/klines`, `/open`,
 `/stats`, `/:id`, `POST /export`) are in `docs/openapi/reality-engine.yaml`.
-`bin/kline_tests` covers the boundaries and the store.
+`bin/kline_tests` covers the boundaries and the store, and each window rule:
+the interest histogram, a loop and re-entry into an initial event, an `entry`
+after capture starts mid-drive (`set_baseline`, also called after a restore),
+`windowed` and its continuation, an RS1 -> RS2 chain with its `fed-back`
+close and `feedback` K-line, a self-feeding run, and CES disjointness. The
+loader refuses a machine whose CESs are not disjoint (`NotDisjoint`): boot
+logs and skips it, and the POST routes answer 422.
 
 The PE half (`src/isre.cpp`, `include/reality/isre.hpp`) records one
 `re-isre-composition/1` per completed push into `<INSTANCE_ISRE_DIR>/<pe_uuid>/`

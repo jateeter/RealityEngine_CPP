@@ -1188,6 +1188,21 @@ struct LoadOptions {
   bool strictSta = false;
 };
 
+// A machine is interned only if its CESs are disjoint (SURFACE_SPEC "CESs are
+// disjoint"): within one sequence an event id appears once, and every
+// nextEventIds entry names an event of its own sequence. The loader throws
+// this for a machine that fails, before anything is constructed; boot logs
+// and skips it, and the POST routes answer 422.
+struct NotDisjoint : std::runtime_error {
+  std::string machine;
+  std::vector<std::string> events;
+  NotDisjoint(std::string m, std::vector<std::string> e)
+      : std::runtime_error("CESs are not disjoint"), machine(std::move(m)), events(std::move(e)) {}
+};
+// The event ids that break disjointness, sorted and unique; empty when the
+// machine's CESs are disjoint.
+std::vector<std::string> ces_disjoint_violations(const Json& machine);
+
 Machine load_machine_from_json_string(const std::string& raw,
                                       std::optional<std::string> id = std::nullopt,
                                       const LoadOptions& opts = {});
