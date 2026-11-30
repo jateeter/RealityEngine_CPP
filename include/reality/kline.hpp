@@ -58,6 +58,10 @@ struct Controls {
   // The longest window, in steps (SURFACE_SPEC "Windows", the span limit):
   // applied to K-lines that open after it changes.
   int maxSpan = 256;
+  // Phase 2, flow windows: whether new flow K-lines open, and the quiet steps
+  // that close one (SURFACE_SPEC "Flow windows", readings 14-21).
+  bool flowCapture = false;
+  int quietSteps = 3;
 };
 
 // GET /api/klines filters (re-kline/2 adds kind, openReason and chain).
@@ -241,6 +245,7 @@ public:
 
 private:
   struct PathEntry {
+    std::string sequence;  // a flow K-line's entries name their sequence (reading 18)
     std::string event;
     long step = 0;
     bool milestone = false;
@@ -250,6 +255,10 @@ private:
     std::string id;          // assigned when its open boundary ticks
     std::string machine, sequence;
     std::string activator;   // the event id that activated what it holds first
+    std::string kind = "episode";      // episode | flow
+    int quietSteps = 3;                // a flow K-line's window
+    int quiet = 0;                     // consecutive quiet steps (reading 17)
+    std::vector<std::string> episodes; // a flow K-line's episodes (reading 19)
     std::string reason = "departure";  // departure | entry | continuation | feedback
     int rank = 3;            // processing order on its open step (reading 12)
     std::string continues;   // a continuation's or feedback K-line's predecessor
@@ -277,6 +286,7 @@ private:
   // A continuation or feedback K-line, opened at the start of the next step
   // holding what its predecessor held (reading 3).
   struct Carry {
+    std::string kind = "episode";
     std::string machine, sequence, reason, continues, chain;
     std::set<std::string> held;
     std::vector<std::string> fedBy;
@@ -324,6 +334,9 @@ private:
   std::map<std::string, Chain> chains_;        // by root id
   std::map<std::string, std::string> memberOf_;  // K-line id -> chain root
   bool baselineSet_ = false;
+  // Each machine's settled pair (reading 15): absent is the zero pair.
+  struct Rest { long step = -1; std::map<int, double> in, out; };
+  std::map<std::string, Rest> rest_;
   std::map<std::string, Closed> closed_;
   std::vector<StepRecord> ring_;
   std::map<std::string, std::vector<ActiveEntry>> baseline_;  // before ring_.front()
@@ -332,6 +345,7 @@ private:
   Stamp stamp(long long lamport, long step, long long commit) const;
   std::vector<ActiveEntry> active_at(const std::string& machine, long step) const;
   const StepRecord* record_for(long step) const;
+  static Json path_entry_json(const PathEntry& p);
   Json build_record(const Open& k, const std::string& outcome, const Json& reason, const Stamp& close,
                     const Json& difference, const std::string& subsumedBy, long sustainThrough,
                     bool ringAvailable) const;
