@@ -10,6 +10,7 @@
 // the deadline.
 
 #include "reality/http.hpp"
+#include "reality/json.hpp"
 
 #include <arpa/inet.h>
 #include <chrono>
@@ -180,6 +181,25 @@ void test_websocket_outlives_the_session_deadline(int port, const std::shared_pt
 
 }  // namespace
 
+// CI#691 / CPP#185: a body that is not JSON is 400 with the error envelope,
+// even from a route whose own handler catches std::exception, and the
+// connection stays usable.
+void test_invalid_json_body_is_400(int port) {
+  for (const std::string bad : {"{nope", "[1,", "hello"}) {
+    int fd = connect_to(port);
+    EXPECT(fd >= 0, "connect for invalid JSON body");
+    if (fd < 0) return;
+    send_all(fd, "POST /json HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: "
+                 + std::to_string(bad.size()) + "\r\nConnection: close\r\n\r\n" + bad);
+    std::string out;
+    read_for(fd, 500ms, out);
+    ::close(fd);
+    EXPECT(out.rfind("HTTP/1.1 400", 0) == 0, "invalid JSON body answers 400: " + bad);
+    EXPECT(out.find("application/json") != std::string::npos, "with a JSON content type: " + bad);
+    EXPECT(out.find("{\"error\":\"invalid JSON body: ") != std::string::npos, "in the error envelope: " + bad);
+  }
+}
+
 int main() {
   ::setenv("HTTP_SESSION_TIMEOUT_MS", std::to_string(kSessionTimeoutMs).c_str(), 1);
   ::setenv("SSE_HEARTBEAT_MS", std::to_string(kHeartbeatMs).c_str(), 1);
@@ -190,6 +210,20 @@ int main() {
   auto wsHub = std::make_shared<http::Server::WebSocketHub>();
   server->sse("/stream", sseHub);
   server->websocket("/ws", wsHub, nullptr);
+  // Shaped like the engines' routes: parse, and turn any std::exception into a
+  // 500 of the route's own. InvalidJsonBody must pass it.
+  server->route("POST", "/json", [](const http::Request& req) {
+    try {
+      try {
+        reality::json::parse(req.body);  // the engines' parse_body
+      } catch (const std::exception& e) {
+        throw http::InvalidJsonBody{e.what()};
+      }
+      return http::Response{};
+    } catch (const std::exception& e) {
+      return http::error_response(e.what(), 500);
+    }
+  });
 
   const int port = free_port();
   std::thread([server, port]() { server->listen(port); }).detach();
@@ -197,6 +231,7 @@ int main() {
   test_sse_outlives_the_session_deadline(port, sseHub);
   test_sse_closed_peer_is_released(port, sseHub);
   test_websocket_outlives_the_session_deadline(port, wsHub);
+  test_invalid_json_body_is_400(port);
 
   if (failures) {
     std::cerr << failures << " http session test(s) failed\n";

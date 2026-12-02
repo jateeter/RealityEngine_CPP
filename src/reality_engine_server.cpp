@@ -1832,7 +1832,16 @@ public:
   }
 
 private:
-  static Json parse_body(const http::Request& req) { return req.body.empty() ? Json::Object{} : json::parse(req.body); }
+  // An empty body is an empty object. A body that is not JSON is bad input:
+  // http::InvalidJsonBody, answered 400 by the server (CI#691, CPP#185).
+  static Json parse_body(const http::Request& req) {
+    if (req.body.empty()) return Json::Object{};
+    try {
+      return json::parse(req.body);
+    } catch (const std::exception& e) {
+      throw http::InvalidJsonBody{e.what()};
+    }
+  }
 
   // Restrict an ABox IRI local name to the generator's PN_LOCAL subset
   // (scripts/generate-owl.py sanitize()) so runtime IRIs match the corpus.
