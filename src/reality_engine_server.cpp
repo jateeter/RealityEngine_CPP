@@ -441,7 +441,15 @@ public:
     });
     server.route("PUT", "/api/config/threshold", [this](const http::Request& req) {
       auto it = req.queryParams.find("threshold");
-      if (it != req.queryParams.end() && !it->second.empty()) matchThreshold = std::stod(it->second);
+      // A missing parameter changes nothing and answers the current value. A
+      // value that is not wholly a finite number is a 400 and changes nothing:
+      // std::stod alone threw on "high" (a 500) and stored 0.7 for "0.7abc"
+      // (RealityEngine_CPP#180, SURFACE_SPEC.md § PUT /api/config/threshold).
+      if (it != req.queryParams.end() && !it->second.empty()) {
+        const auto parsed = http::parse_finite_number(it->second);
+        if (!parsed) return http::error_response("threshold must be a number", 400);
+        matchThreshold = *parsed;
+      }
       return ok(Json::Object{{"success", true}, {"threshold", matchThreshold}});
     });
     server.route("POST", "/api/vectors/search", [this](const http::Request& req) {

@@ -143,6 +143,11 @@ bool is_internal_host(const std::string& host);
 
 Response json_response(const std::string& body, int status = 200);
 Response error_response(const std::string& message, int status = 400);
+// A query value read as a number: the whole string must parse, and the result
+// must be finite. "0.7abc", "nan", "inf" and "" are refused (std::nullopt), so a
+// route answers 400 and changes nothing (SURFACE_SPEC.md, PUT
+// /api/config/threshold; RealityEngine_CI#674).
+std::optional<double> parse_finite_number(const std::string& text);
 // The participant clock on outbound calls (RealityEngine_CI#600): `stamp`
 // ticks and returns the RE-Clock value for a request to an internal peer, and
 // `receive` takes each such response's RE-Clock (or none). Unset, nothing is

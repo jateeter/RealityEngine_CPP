@@ -200,7 +200,19 @@ void test_invalid_json_body_is_400(int port) {
   }
 }
 
+// PUT /api/config/threshold reads its value with parse_finite_number
+// (RealityEngine_CPP#180): the whole value must be a finite number.
+void test_parse_finite_number() {
+  EXPECT(http::parse_finite_number("0.7") == 0.7, "0.7 parses");
+  EXPECT(http::parse_finite_number("1") == 1.0, "1 parses");
+  EXPECT(http::parse_finite_number("-0.25") == -0.25, "-0.25 parses");
+  EXPECT(http::parse_finite_number("1e-3") == 1e-3, "1e-3 parses");
+  for (const char* bad : {"high", "0.7abc", "nan", "NaN", "inf", "-inf", "", " 0.7", "0.7 ", "1e999"})
+    EXPECT(!http::parse_finite_number(bad), std::string("refused: '") + bad + "'");
+}
+
 int main() {
+  test_parse_finite_number();
   ::setenv("HTTP_SESSION_TIMEOUT_MS", std::to_string(kSessionTimeoutMs).c_str(), 1);
   ::setenv("SSE_HEARTBEAT_MS", std::to_string(kHeartbeatMs).c_str(), 1);
   ::setenv("HTTP_WORKERS", "2", 1);
