@@ -223,6 +223,10 @@ public:
   // start_capture does, at the first step, reset or removal that needs it, so
   // boot reads no part of the store.
   void start_capture_on_demand() { controls_.capture = true; pendingStart_ = true; }
+  // Starts a pending capture now. Every K-line read route calls it first, so
+  // the checkpoint's open K-lines are closed before the store answers anyone:
+  // the store's first reader, not only its first step, is the demand.
+  void begin_if_pending() { if (pendingStart_) start_capture(); }
   // A committed step (its commit tick already taken).
   void on_step(const StepView& view);
   // A reset: every open K-line closes `interrupted` ("reset") at `last`, the
@@ -335,7 +339,6 @@ private:
   std::string instance_;
   Store store_;
   bool pendingStart_ = false;
-  void begin_if_pending() { if (pendingStart_) start_capture(); }
   Tick tick_;
   Controls controls_;
   int longestPath_ = 7;

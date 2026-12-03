@@ -184,10 +184,12 @@ public:
     // parameterised one, which would otherwise take "open" and "stats" as ids.
     server.route("GET", "/api/klines/open", [this](const http::Request&) {
       std::lock_guard<std::mutex> lock(spaceRuntimeMutex);
+      klines->begin_if_pending();
       return ok(klines->open_json());
     });
     server.route("GET", "/api/klines/stats", [this](const http::Request&) {
       std::lock_guard<std::mutex> lock(spaceRuntimeMutex);
+      klines->begin_if_pending();
       return ok(klines->stats());
     });
     // ── Runtime snapshots (RealityEngine_CI#287; SURFACE_SPEC "Routes") ──
@@ -321,12 +323,14 @@ public:
       http::Response r;
       r.status = 200;
       r.contentType = "application/x-ndjson";
+      klines->begin_if_pending();
       r.body = klines->export_bundle(outcomes, since, machinesSel);
       return r;
     });
     server.route("GET", "/api/klines/:id", [this](const http::Request& req) {
       const std::string id = url_decode(req.pathParams.at("id"));
       std::lock_guard<std::mutex> lock(spaceRuntimeMutex);
+      klines->begin_if_pending();
       if (auto rec = klines->get(id)) return ok(*rec);
       return http::error_response("no K-line " + id, 404);
     });
@@ -347,6 +351,7 @@ public:
       f.kind = q("kind");
       f.openReason = q("openReason");
       f.chain = q("chain");
+      klines->begin_if_pending();
       return ok(klines->list(f, since, static_cast<int>(limit)));
     });
     server.route("GET", "/api/health", [this](const http::Request&) {
