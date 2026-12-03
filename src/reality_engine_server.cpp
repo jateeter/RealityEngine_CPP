@@ -1321,7 +1321,11 @@ public:
       } catch (...) {}
       if (fs::exists(machinesDirectory)) for (const auto& p : fs::recursive_directory_iterator(machinesDirectory)) if (p.path().extension() == ".json") {
         std::string relFile = fs::relative(p.path(), machinesDirectory).generic_string();
-        Json::Object entry{{"filename", p.path().filename().string()}, {"relFile", relFile}, {"name", p.path().stem().string()}, {"description", ""}, {"version", "1.0.0"}, {"metadata", Json::Object{}}, {"sequenceCount", 0.0}};
+        // A catalog of files, never opened: filename, relFile and the semantics
+        // fields only (SURFACE_SPEC "The corpus file catalog", RealityEngine_CI#677,
+        // option C). name/description/version/metadata/sequenceCount were
+        // placeholders here and real values on Scala, a 2-1 split on all five.
+        Json::Object entry{{"filename", p.path().filename().string()}, {"relFile", relFile}};
         // Manifest keys are "<domain>/<stem>": domains/<d>/X.json -> d/X, else core/X.
         std::string key = relFile.rfind("domains/", 0) == 0 ? relFile.substr(8) : "core/" + relFile;
         if (key.size() > 5 && key.ends_with(".json")) key.erase(key.size() - 5);
