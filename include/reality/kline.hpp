@@ -104,7 +104,13 @@ public:
   Store() = default;
   // `dir` empty: an in-memory store (an instance whose UUID was minted, or a
   // test). Throws when an on-disk store cannot be opened.
+  //
+  // Constructing one reads nothing: the segments are read the first time
+  // anything needs them (owner ruling 2026-12-02, SURFACE_SPEC "The K-line
+  // store", loading on demand). A store of ~900 MB read at boot held the
+  // engine off its port past every health wait.
   explicit Store(std::filesystem::path dir);
+  bool loaded() const { return loaded_; }
 
   bool persistent() const { return !dir_.empty(); }
   const std::filesystem::path& dir() const { return dir_; }
@@ -131,7 +137,7 @@ public:
     std::string segment;
     std::uint64_t offset = 0;
   };
-  const std::vector<Meta>& records() const { return metas_; }
+  const std::vector<Meta>& records() const { ensure_loaded(); return metas_; }
   std::optional<Json> record(const std::string& id) const;
   Json record_at(const Meta& m) const;
   // The stored line of a record or event, byte for byte (bundles carry it).
@@ -167,15 +173,18 @@ private:
     std::string format;  // the K-line record format it holds, once it holds one
   };
   std::filesystem::path dir_;
-  std::vector<Segment> segments_;
-  std::vector<Meta> metas_;
-  std::map<std::string, size_t> byId_;
+  // Filled by load(), which the first use runs; mutable so a const reader can.
+  mutable bool loaded_ = false;
+  mutable std::vector<Segment> segments_;
+  mutable std::vector<Meta> metas_;
+  mutable std::map<std::string, size_t> byId_;
   // sustain-end events per K-line: (through, raw line, at-commit)
-  std::map<std::string, std::vector<std::pair<long, std::string>>> events_;
+  mutable std::map<std::string, std::vector<std::pair<long, std::string>>> events_;
   std::vector<std::string> lines_;  // in-memory store only
   static constexpr std::uint64_t kSealBytes = 64ULL * 1024 * 1024;
 
   void load();
+  void ensure_loaded() const;
   void write_manifest() const;
   void write_index() const;
   Segment& active_segment(const std::string& fingerprint, long long commit, const std::string& format);
@@ -210,6 +219,10 @@ public:
   // "Controls"). Turning it off is `controls().capture = false`, which leaves
   // the store and its checkpoint untouched.
   void start_capture();
+  // klineCapture on at boot (RE_KLINE_CAPTURE): capture is on, and starts, as
+  // start_capture does, at the first step, reset or removal that needs it, so
+  // boot reads no part of the store.
+  void start_capture_on_demand() { controls_.capture = true; pendingStart_ = true; }
   // A committed step (its commit tick already taken).
   void on_step(const StepView& view);
   // A reset: every open K-line closes `interrupted` ("reset") at `last`, the
@@ -321,6 +334,8 @@ private:
 
   std::string instance_;
   Store store_;
+  bool pendingStart_ = false;
+  void begin_if_pending() { if (pendingStart_) start_capture(); }
   Tick tick_;
   Controls controls_;
   int longestPath_ = 7;

@@ -493,6 +493,22 @@ int main() {
       CHECK(fs::exists(dir / "open.json"), "the open table is checkpointed");
     }
     {
+      // Opening a store reads nothing; its first use does (owner ruling
+      // 2026-12-02, SURFACE_SPEC "The K-line store", loading on demand).
+      kline::Store lazy(dir);
+      CHECK(!lazy.loaded(), "opening a store reads none of it");
+      CHECK(lazy.records().size() == 1, "its first use reads it: the completed K-line is there");
+      CHECK(lazy.loaded(), "and it is loaded from then on");
+    }
+    {
+      // Capture on at boot starts at the first step, not at boot.
+      long long lamport = 4000;
+      kline::Tracker t("01a218ae-9950-76ed-aded-d4cf80228cf4", kline::Store(dir), [&] { return ++lamport; });
+      t.start_capture_on_demand();
+      CHECK(t.controls().capture, "capture on at boot reports on");
+      CHECK(!t.store().loaded(), "and has read no part of the store");
+    }
+    {
       long long lamport = 5000;
       kline::Tracker t("01a218ae-9950-76ed-aded-d4cf80228cf4", kline::Store(dir), [&] { return ++lamport; });
       t.controls().capture = true;

@@ -139,8 +139,11 @@ public:
     // completion is published, so an observer woken for step n finds n's
     // arbitration records already there (#296). A reset (-1) restarts the step
     // count and drops what was retained; the clock keeps its value.
+    // Nothing here reads the store: it is read on demand, after the corpus has
+    // loaded, by the first K-line route, captured step or budget change (owner
+    // ruling 2026-12-02, SURFACE_SPEC "The K-line store"). Its budget warning
+    // reaches /api/health once it has been read.
     klines = make_kline_tracker();
-    klines->refresh_budget();  // a population over budget from an earlier run warns from boot
     spaceRuntime.onStepCommitted = [this](long step) {
       if (step >= 0) {
         // A committed step ticks commit and lamport together (#600).
@@ -2345,8 +2348,9 @@ private:
     // from it; only capture writes to it.
     auto tracker = std::make_unique<kline::Tracker>(clock.instance(), kline::Store(dir), [this] { return clock.send(); });
     if (capture) {
-      std::cerr << "K-line capture on — store " << (dir.empty() ? std::string("in memory") : dir.string()) << "\n";
-      tracker->start_capture();
+      std::cerr << "K-line capture on — store " << (dir.empty() ? std::string("in memory") : dir.string())
+                << " (read on demand)\n";
+      tracker->start_capture_on_demand();
     }
     return tracker;
   }
