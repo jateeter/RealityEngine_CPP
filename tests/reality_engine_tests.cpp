@@ -16,6 +16,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <stdexcept>
 #include <thread>
@@ -1836,6 +1837,17 @@ int main() {
     // The metadata describes the fold's inputs, and now sits beside a value
     // that is actually the fold.
     assert(r.machineOutput->metadata.at("combinedFrom").as_number() == 2.0);
+
+    // The pick's metadata is exactly these three keys on every runtime,
+    // voters and followers alike (owner ruling on RealityEngine_Scala#248,
+    // 2026-12-03; SURFACE_SPEC "A combined machine output reports both where
+    // it came from and what it is"). The machine-output parity stage compares
+    // it field by field, so a key added here fails it on every runtime.
+    {
+      std::set<std::string> keys;
+      for (const auto& [k, _] : r.machineOutput->metadata) keys.insert(k);
+      assert((keys == std::set<std::string>{"arbiter", "combinedFrom", "sources"}));
+    }
 
     // A single contributor folds to itself, so the two agree — the case that
     // would hide a broken fold if it were the only one tested.
