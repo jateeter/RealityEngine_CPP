@@ -31,7 +31,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         text_format = (request.get("text") or {}).get("format") or {}
-        if text_format.get("type") != "json_schema":
+        instructions = request.get("instructions", "")
+        # A model with no structured output gets no text.format and the
+        # completion contract in its instructions (RealityEngine_CI#693).
+        contract = "Respond with ONLY one JSON object" in instructions
+        if text_format.get("type") != "json_schema" and not (not text_format and contract):
             self._json(200, {
                 "id": "resp_bad_schema",
                 "status": "completed",
@@ -53,6 +57,8 @@ class Handler(BaseHTTPRequestHandler):
             "model": request.get("model", "gpt-5"),
             "status": "completed",
             "receivedTextFormat": text_format,
+            "receivedInstructions": instructions,
+            "receivedAuthorization": self.headers.get("authorization") is not None,
             "output_text": json.dumps(output),
         })
 

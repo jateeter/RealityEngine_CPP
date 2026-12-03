@@ -394,6 +394,33 @@ if signal.get("lastValue") != [1, 0, 0.83, 0]:
 ' "$payload"
 }
 
+assert_openai_status_keyless() {
+  local payload="$1"
+  python3 -c '
+import json, sys
+data = json.loads(sys.argv[1])
+if data.get("hasApiKey") is not False or data.get("reachable") is not True:
+    raise SystemExit(f"OpenAI status without a key should ask the endpoint: {data!r}")
+' "$payload"
+}
+
+assert_openai_dispatch_contract() {
+  local payload="$1"
+  python3 -c '
+import json, sys
+data = json.loads(sys.argv[1])
+if data.get("success") is not True:
+    raise SystemExit(f"OpenAI contract dispatch failed: {data!r}")
+response = data.get("response", {})
+if response.get("receivedTextFormat"):
+    raise SystemExit(f"nemotron-3-nano was sent a text.format: {response!r}")
+if "Respond with ONLY one JSON object" not in response.get("receivedInstructions", ""):
+    raise SystemExit(f"completion contract missing from instructions: {response!r}")
+if response.get("receivedAuthorization") is not False:
+    raise SystemExit(f"a bearer was sent with no OPENAI_API_KEY: {response!r}")
+' "$payload"
+}
+
 assert_openai_dispatch_failure() {
   local payload="$1"
   python3 -c '
@@ -891,7 +918,7 @@ INTEGRATIONS_CONFIG="config/integrations.example.json" \
   TRIGGERS_ENABLED=true \
   PE_SOURCE_BOOTSTRAP=auto \
   OPENAI_BASE_URL="http://localhost:${OPENAI_STUB_E2E_PORT}/v1" \
-  OPENAI_API_KEY="sk-e2e-stub" \
+  OPENAI_MODEL="gpt-5" \
   bin/perception_engine_server "$PERCEPTION_ENGINE_E2E_PORT" "http://localhost:${REALITY_ENGINE_E2E_PORT}" "$LOCAL_AI_API_URL" "$LOCAL_AI_MACHINES_DIR" "$VECTOR_DIMENSION" >/tmp/perception_engine_e2e.log 2>&1 &
 PERCEPTION_PID="$!"
 wait_for_http "http://localhost:${PERCEPTION_ENGINE_E2E_PORT}/api/health" "Perception Engine"
@@ -927,6 +954,12 @@ openai_failure="$(curl -sS -X POST "${PE_URL}/api/integrations/openai/dispatch" 
 assert_openai_dispatch_failure "$openai_failure"
 openai_success="$(curl -sf -X POST "${PE_URL}/api/integrations/openai/dispatch" -H "Content-Type: application/json" -d '{"id":"'"$dispatch_id"'","triggerPush":false}')"
 assert_openai_dispatch_success "$openai_success"
+# No OPENAI_API_KEY is set: the key is optional and status asks the endpoint
+# anyway (RealityEngine_CI#692). The universe model takes no schema, so its
+# dispatch carries the completion contract in instructions (RealityEngine_CI#693).
+assert_openai_status_keyless "$(curl -sf "${PE_URL}/api/integrations/openai/status")"
+openai_contract="$(curl -sf -X POST "${PE_URL}/api/integrations/openai/dispatch" -H "Content-Type: application/json" -d '{"id":"'"$dispatch_id"'","model":"nemotron-3-nano:4b-mlx","triggerPush":false}')"
+assert_openai_dispatch_contract "$openai_contract"
 
 completion_downstream='{"version":"1.0.0","machine":{"name":"E2E Async Completion Consumer","description":"Consumes async agent completion source after dispatch record delivery","arbiterRule":"PASSTHROUGH","perceptualMapping":{"input":{"offset":4200,"length":4},"output":{"offset":4710,"length":2}},"sequences":[{"id":"e2e-async-completion-seq","name":"completion source drives downstream transition","events":[{"id":"e2e-async-completion-ready","elements":[{"value":1,"comparatorType":"equals"},{"value":0,"comparatorType":"equals"},{"value":0.75,"comparatorType":"equals"},{"value":0,"comparatorType":"equals"}],"isInitial":true,"outputEvents":[{"id":"e2e-async-completion-out","vector":[1,0],"metadata":{"boundary":"agent completion consumed"}}]}]}]}}'
 post_machine "$completion_downstream"
