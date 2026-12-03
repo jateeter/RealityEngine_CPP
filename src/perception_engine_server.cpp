@@ -1551,6 +1551,7 @@ private:
     if (const char* mapping = std::getenv("OPENAI_COMPLETION_SOURCE_MAPPING_ID")) openaiCompletionSourceMappingId = mapping;
     if (const char* apiKey = std::getenv("OPENAI_API_KEY")) openaiApiKey = apiKey;
     while (!openaiBaseUrl.empty() && openaiBaseUrl.back() == '/') openaiBaseUrl.pop_back();
+    if (openaiBaseUrl.empty()) openaiBaseUrl = ollamaBaseUrl + "/v1";
     if (const char* enabled = std::getenv("ACP_ENABLED")) acpEnabled = truthy_env(enabled);
     if (const char* platform = std::getenv("ACP_PLATFORM")) acpPlatform = platform;
     if (const char* surface = std::getenv("ACP_SURFACE")) acpSurface = surface;
@@ -4254,8 +4255,10 @@ private:
   // The OpenAI route speaks the Responses API to the engine's local LLM by
   // default, never a cloud provider (owner ruling 2026-11-01, SURFACE_SPEC.md
   // § Integrations; RealityEngine_CI#692): Ollama's OpenAI-compatible API and
-  // the universe model.
-  std::string openaiBaseUrl = "http://localhost:11434/v1";
+  // the universe model. Empty until configured: it then defaults to the
+  // Ollama base URL's /v1, so on the TLS lane it follows OLLAMA_BASE_URL to
+  // Ollama's front rather than naming a plaintext URL of its own.
+  std::string openaiBaseUrl;
   std::string openaiModel = "nemotron-3-nano:4b-mlx";
   std::string openaiCompletionSourceMappingId = "agent-completion-risk";
   std::string openaiApiKey;
