@@ -182,12 +182,17 @@ long long segment_commit(const std::string& name) {
 }  // namespace
 
 Store::Store(fs::path dir) : dir_(std::move(dir)) {
-  if (dir_.empty()) return;
+  if (dir_.empty()) { loaded_ = true; return; }
   fs::create_directories(dir_);
-  load();
+}
+
+void Store::ensure_loaded() const {
+  if (!loaded_) const_cast<Store*>(this)->load();
 }
 
 void Store::load() {
+  loaded_ = true;
+  if (dir_.empty()) return;  // in memory (a default-constructed store): nothing on disk
   std::map<std::string, Segment> known;
   if (fs::exists(dir_ / "manifest.json")) {
     Json m = json::parse(read_file(dir_ / "manifest.json"));
@@ -315,6 +320,7 @@ void Store::seal(Segment& s) {
 }
 
 void Store::append(const std::vector<Json>& lines, const std::string& fingerprint, long long commit) {
+  ensure_loaded();
   if (lines.empty()) return;
   std::string format;
   for (const auto& l : lines) {
@@ -360,6 +366,7 @@ void Store::append(const std::vector<Json>& lines, const std::string& fingerprin
 }
 
 void Store::checkpoint(const Json& open) {
+  ensure_loaded();
   if (!persistent()) return;
   write_durable(dir_ / "open.json", jcs(open) + "\n");
 }
@@ -374,6 +381,7 @@ std::optional<Json> Store::read_checkpoint() const {
 }
 
 std::string Store::raw_at(const Meta& m) const {
+  ensure_loaded();
   if (!persistent()) return lines_.at(m.line);
   std::ifstream in(dir_ / m.segment, std::ios::binary);
   in.seekg(static_cast<std::streamoff>(m.offset));
@@ -383,6 +391,7 @@ std::string Store::raw_at(const Meta& m) const {
 }
 
 std::vector<std::string> Store::raw_events(const std::string& id) const {
+  ensure_loaded();
   std::vector<std::string> out;
   auto it = events_.find(id);
   if (it != events_.end())
@@ -391,6 +400,7 @@ std::vector<std::string> Store::raw_events(const std::string& id) const {
 }
 
 Json Store::record_at(const Meta& m) const {
+  ensure_loaded();
   Json j = json::parse(raw_at(m));
   // A sustain-end appended later belongs on the record as served.
   auto it = events_.find(m.id);
@@ -401,12 +411,14 @@ Json Store::record_at(const Meta& m) const {
 }
 
 std::optional<Json> Store::record(const std::string& id) const {
+  ensure_loaded();
   auto it = byId_.find(id);
   if (it == byId_.end()) return std::nullopt;
   return record_at(metas_[it->second]);
 }
 
 Json Store::stats(const Controls& controls) const {
+  ensure_loaded();
   Json::Object byOutcome, byMachine, byOpenReason, byKind;
   for (const auto& m : metas_) {
     byOutcome[m.outcome] = byOutcome[m.outcome].as_number() + 1;
@@ -430,6 +442,7 @@ Json Store::stats(const Controls& controls) const {
 }
 
 std::vector<std::string> Store::warnings(const Controls& controls) const {
+  ensure_loaded();
   std::uint64_t sealed = 0;
   size_t unexported = 0;
   for (const auto& s : segments_) {
@@ -445,12 +458,14 @@ std::vector<std::string> Store::warnings(const Controls& controls) const {
 }
 
 void Store::mark_exported(const std::set<std::string>& names) {
+  ensure_loaded();
   for (auto& s : segments_) if (names.count(s.name)) s.exported = true;
   write_manifest();
   refresh_warnings(lastControls_);
 }
 
 void Store::refresh_warnings(const Controls& controls) {
+  ensure_loaded();
   lastControls_ = controls;
   auto w = warnings(controls);
   std::lock_guard<std::mutex> lock(warnCache_->m);
@@ -463,6 +478,7 @@ std::vector<std::string> Store::cached_warnings() const {
 }
 
 void Store::enforce_budget(const Controls& controls) {
+  ensure_loaded();
   enforce_budget_now(controls);
   refresh_warnings(controls);
 }
@@ -646,6 +662,7 @@ std::vector<std::string> Tracker::open_ids() const {
 }
 
 void Tracker::set_baseline(const std::map<std::string, Machine>& running) {
+  begin_if_pending();
   baseline_.clear();
   current_.clear();
   for (const auto& [_, m] : running) baseline_[m.name] = actives_of(m);
@@ -715,6 +732,7 @@ int rank_of(const std::string& reason) {
 }  // namespace
 
 void Tracker::on_step(const StepView& v) {
+  begin_if_pending();
   if (!controls_.capture || !v.simulation || !v.running) return;
   const SimulationStep& sim = *v.simulation;
   const auto& running = *v.running;
@@ -1579,6 +1597,7 @@ void fold_runs(Json& record) {
 }
 
 void Tracker::on_reset() {
+  begin_if_pending();
   if (!controls_.capture) return;
   std::vector<Json> lines;
   std::vector<std::pair<std::tuple<std::string, std::string, long>, size_t>> order;
@@ -1611,6 +1630,7 @@ void Tracker::on_reset() {
 }
 
 void Tracker::on_machine_removed(const std::string& machineName) {
+  begin_if_pending();
   if (!controls_.capture) return;
   std::vector<Json> lines;
   std::vector<Open> keep;
@@ -1734,6 +1754,7 @@ void Tracker::recover() {
 }
 
 void Tracker::start_capture() {
+  pendingStart_ = false;
   open_.clear();
   sustain_.clear();
   carries_.clear();
