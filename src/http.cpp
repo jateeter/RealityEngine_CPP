@@ -2,6 +2,7 @@
 #include "reality/json.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/beast/core.hpp>
@@ -787,6 +788,19 @@ Response json_response(const std::string& body, int status) { return {status, bo
 
 Response error_response(const std::string& message, int status) {
   return json_response(json::stringify(json::Value::Object{{"error", message}}), status);
+}
+
+std::optional<double> parse_finite_number(const std::string& text) {
+  if (text.empty() || std::isspace(static_cast<unsigned char>(text.front()))) return std::nullopt;
+  double value = 0;
+  std::size_t pos = 0;
+  try {
+    value = std::stod(text, &pos);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+  if (pos != text.size() || !std::isfinite(value)) return std::nullopt;
+  return value;
 }
 
 struct ParsedUrl {
