@@ -34,6 +34,18 @@ struct Response {
   std::vector<std::pair<std::string, std::string>> headers;
 };
 
+// A request body that is not valid JSON (SURFACE_SPEC.md "Error envelope",
+// owner ruling 2026-11-01, RealityEngine_CI#691). It is bad input: the server
+// answers 400 {"error": "invalid JSON body: <parse failure>"}, never 500.
+//
+// Deliberately not a std::exception. Route handlers catch std::exception for
+// their own failures and answer 500 (or their own 400 text); this has to pass
+// them and reach the dispatcher, which alone maps it to the 400 envelope, so
+// every route that reads a JSON body answers it the same way (CPP#185).
+struct InvalidJsonBody {
+  std::string message;
+};
+
 class SseSession;
 
 class Server {

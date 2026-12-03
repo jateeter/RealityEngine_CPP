@@ -665,6 +665,9 @@ private:
       std::optional<Response> refused;
       if (server.beforeRequest) refused = server.beforeRequest(req);
       response = refused ? std::move(*refused) : handle_with_idempotency(server, std::move(req));
+    } catch (const InvalidJsonBody& e) {
+      // Bad input, not a runtime error (CI#691): the connection stays usable.
+      response = error_response("invalid JSON body: " + e.message, 400);
     } catch (const std::exception& e) {
       response = error_response(e.what(), 500);
       keepAlive = false;

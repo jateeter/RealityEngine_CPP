@@ -90,8 +90,15 @@ bool source_bootstrap_env(const char* value) {
   return true;
 }
 
+// An empty body is an empty object. A body that is not JSON is bad input:
+// http::InvalidJsonBody, answered 400 by the server (CI#691, CPP#185).
 Json parse_body(const http::Request& req) {
-  return req.body.empty() ? Json::Object{} : json::parse(req.body);
+  if (req.body.empty()) return Json::Object{};
+  try {
+    return json::parse(req.body);
+  } catch (const std::exception& e) {
+    throw http::InvalidJsonBody{e.what()};
+  }
 }
 
 http::Response ok(const Json& value) {
