@@ -183,9 +183,9 @@ flags):
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama adapter base URL |
 | `OLLAMA_MODEL` | `gpt-oss:20b` | Default Ollama model for PE-controlled dispatch |
 | `OLLAMA_COMPLETION_SOURCE_MAPPING_ID` | `agent-completion-risk` | Default source mapping for Ollama completion commits |
-| `OPENAI_API_KEY` | unset | API key for caller-driven OpenAI Responses dispatch |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible Responses API base URL |
-| `OPENAI_MODEL` | `gpt-5` | Default OpenAI model for PE-controlled dispatch |
+| `OPENAI_API_KEY` | unset | Optional; sent as a bearer when set. The local default needs none |
+| `OPENAI_BASE_URL` | `http://localhost:11434/v1` | OpenAI-compatible Responses API base URL: the local LLM (Ollama), never a cloud provider by default |
+| `OPENAI_MODEL` | `nemotron-3-nano:4b-mlx` | Default model for PE-controlled dispatch: the universe model |
 | `OPENAI_COMPLETION_SOURCE_MAPPING_ID` | `agent-completion-risk` | Default source mapping for OpenAI completion commits |
 | `ACP_ENABLED` | `true` | Enable ACP/OpenClaw adapter metadata in PE status |
 | `ACP_COMMAND` / `OPENCLAW_ACP_COMMAND` | `openclaw acp` | External OpenClaw ACP command recorded in no-wait handoff receipts |

@@ -1868,16 +1868,13 @@ private:
     Json models = nullptr;
     Json error = nullptr;
     bool reachable = false;
-    if (openaiApiKey.empty()) {
-      error = "OPENAI_API_KEY is not configured";
-    } else {
-      try {
-        models = json::parse(http::request_json("GET", openaiBaseUrl + "/models", "", openai_headers()));
-        reachable = !models.at("error").is_object();
-        if (!reachable) error = models.at("error");
-      } catch (const std::exception& e) {
-        error = Json(e.what());
-      }
+    // The key is optional (RealityEngine_CI#692): ask the endpoint either way.
+    try {
+      models = json::parse(http::request_json("GET", openaiBaseUrl + "/models", "", openai_headers()));
+      reachable = !models.at("error").is_object();
+      if (!reachable) error = models.at("error");
+    } catch (const std::exception& e) {
+      error = Json(e.what());
     }
     return Json::Object{
       {"baseUrl", openaiBaseUrl},
@@ -2262,8 +2259,10 @@ private:
     }
   }
 
+  // The bearer only when OPENAI_API_KEY is set; its absence is not an error,
+  // since the default provider is the local LLM (RealityEngine_CI#692).
   std::map<std::string, std::string> openai_headers() const {
-    if (openaiApiKey.empty()) throw std::runtime_error("OPENAI_API_KEY is not configured");
+    if (openaiApiKey.empty()) return {};
     return {
       {"Authorization", "Bearer " + openaiApiKey}
     };
@@ -2475,7 +2474,7 @@ private:
   Json build_openai_payload(const DispatchRecord& record, const Json& body, const std::string& model, const std::string& sourceMappingId) const {
     if (body.at("payload").is_object()) return body.at("payload");
     const Json mapping = sourceMappingId.empty() ? Json(nullptr) : configured_source_mapping(sourceMappingId);
-    const std::string instructions = body.at("instructions").as_string(
+    std::string instructions = body.at("instructions").as_string(
       "You are a PE-controlled OpenAI adapter. Analyze the trigger envelope and respond as JSON. "
       "When committing a PE completion, include a numeric values array matching the configured source mapping.");
     const std::string prompt = body.at("prompt").as_string(
@@ -2496,9 +2495,17 @@ private:
     if (body.at("maxOutputTokens").is_number()) payload["max_output_tokens"] = body.at("maxOutputTokens");
     if (body.at("temperature").is_number()) payload["temperature"] = body.at("temperature");
     if (body.at("reasoning").is_object()) payload["reasoning"] = body.at("reasoning");
+    // A request's own `text`, or an explicit `responseFormatMode`, wins. A
+    // model that cannot take a schema gets no `text.format` and the completion
+    // contract in its instructions instead, byte for byte the text the Ollama
+    // route appends (owner ruling 2026-11-01, SURFACE_SPEC.md § Integrations;
+    // RealityEngine_CI#693).
     if (body.at("text").is_object()) payload["text"] = body.at("text");
-    else if (body.at("responseFormatMode").as_string("json-schema") == "json-object") payload["text"] = Json::Object{{"format", Json::Object{{"type", "json_object"}}}};
-    else payload["text"] = openai_text_format_for_mapping(mapping);
+    else if (body.at("responseFormatMode").is_string()) {
+      if (body.at("responseFormatMode").as_string() == "json-object") payload["text"] = Json::Object{{"format", Json::Object{{"type", "json_object"}}}};
+      else payload["text"] = openai_text_format_for_mapping(mapping);
+    } else if (ollama_model_supports_structured_output(model)) payload["text"] = openai_text_format_for_mapping(mapping);
+    else payload["instructions"] = instructions + completion_contract_prompt(mapping);
     return Json(payload);
   }
 
@@ -4237,8 +4244,12 @@ private:
   // RealityEngine_CI/docs/OLLAMA_INTEGRATION.md.
   std::string ollamaModel = "nemotron-3-nano:4b-mlx";
   std::string ollamaCompletionSourceMappingId = "agent-completion-risk";
-  std::string openaiBaseUrl = "https://api.openai.com/v1";
-  std::string openaiModel = "gpt-5";
+  // The OpenAI route speaks the Responses API to the engine's local LLM by
+  // default, never a cloud provider (owner ruling 2026-11-01, SURFACE_SPEC.md
+  // § Integrations; RealityEngine_CI#692): Ollama's OpenAI-compatible API and
+  // the universe model.
+  std::string openaiBaseUrl = "http://localhost:11434/v1";
+  std::string openaiModel = "nemotron-3-nano:4b-mlx";
   std::string openaiCompletionSourceMappingId = "agent-completion-risk";
   std::string openaiApiKey;
   bool acpEnabled = true;
