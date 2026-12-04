@@ -490,6 +490,13 @@ public:
     }
     load_integration_registry();
     configure_ollama_from_environment();
+    // The frame starter's role at boot (PE_FRAME_STARTER, PE_FRAME_ORACLE); off
+    // unless configured (SURFACE_SPEC "Frame starter", #972).
+    if (const char* role = std::getenv("PE_FRAME_STARTER"); role && *role) {
+      const char* oracle = std::getenv("PE_FRAME_ORACLE");
+      if (auto refused = set_frame_starter(Json(std::string(role)), oracle && *oracle ? Json(std::string(oracle)) : Json(nullptr)))
+        std::cerr << "frame starter: PE_FRAME_STARTER=" << role << " refused: " << refused->second << "\n";
+    }
     // No machine catalog is copied (option A, RealityEngine_CI#972): the
     // merge entry carries its fold's transformation, and trigger dispatch
     // fills a per-machine binding cache on demand (lookup_machine).
@@ -894,6 +901,12 @@ public:
                                   maxBytes.as_number() > 9007199254740991.0 ||
                                   maxBytes.as_number() != std::floor(maxBytes.as_number())))
         return http::error_response("isreStoreMaxBytes requires a whole number in [0, 9007199254740991]", 400);
+      // The frame starter (SURFACE_SPEC "Frame starter", #972): validated and
+      // applied before anything else changes.
+      if (!body.at("frameStarter").is_null() || !body.at("frameOracle").is_null()) {
+        auto refused = set_frame_starter(body.at("frameStarter"), body.at("frameOracle"));
+        if (refused) return http::error_response(refused->second, refused->first);
+      }
       std::string algorithm;
       bool captureNow = false;
       long long bytesNow = 0;
@@ -915,8 +928,20 @@ public:
         bytesNow = isreRecorder->controls().storeMaxBytes;
       }
       broadcast_state();
-      return ok(Json::Object{{"success", true}, {"matchAlgorithm", algorithm}, {"isreCapture", captureNow},
-                             {"isreStoreMaxBytes", static_cast<double>(bytesNow)}});
+      Json::Object answer{{"success", true}, {"matchAlgorithm", algorithm}, {"isreCapture", captureNow},
+                          {"isreStoreMaxBytes", static_cast<double>(bytesNow)}};
+      {
+        std::lock_guard<std::mutex> lock(starterMutex);
+        answer["frameStarter"] = frameStarter;
+        answer["frameOracle"] = frameOracle.empty() ? Json(nullptr) : Json(frameOracle);
+      }
+      return ok(answer);
+    });
+    server.route("GET", "/api/frames/started", [this](const http::Request&) { return ok(frames_started_json()); });
+    server.route("POST", "/api/frames/requests", [this](const http::Request& req) {
+      auto body = parse_body(req);
+      auto [status, answer] = frame_request(body);
+      return http::json_response(json::stringify(answer), status);
     });
     // The PE half of K-lines (RealityEngine_CI#603; SURFACE_SPEC "Routes (PE)").
     server.route("GET", "/api/isre-composition/stats", [this](const http::Request&) {
@@ -3554,6 +3579,8 @@ private:
       // Step k has committed: the mutation Sources inject here, during the
       // fold, before ISRE(k+1) is presented (#972).
       inject_mutations();
+      // The step's K-line facts go to the frame starter, off the push path (#972).
+      enqueue_starter_step(parsed);
       // Built outside stateMutex: a fallback lookup may call the RE.
       auto osreFold = osre_fold_cells(parsed);
       {
@@ -3996,6 +4023,288 @@ private:
     std::map<int, OsreFoldCell> cells;
     for (auto& [cell, entry] : byCell) cells[cell] = OsreFoldCell{entry.first, entry.second};
     return cells;
+  }
+
+  // ── The frame starter (SURFACE_SPEC "Frame starter"; CONTINUATIONS_APPROVAL_CHAIN
+  // "Frames started by a Perception Engine"; RealityEngine_CI#972, C2) ─────
+  // The PE instigates and the lifecycle governs. A starter reads each step's
+  // K-line delta and merge entries and, off the push path, in step order:
+  //   - opens a frame per opened K-line (POST {lifecycle}/klines/frames);
+  //   - on a governed firing, records it and resumes k0;
+  //   - closes the frame when the K-line closes.
+  // self holds its instance's sole-use key, oracle the shared key; a delegate
+  // holds none and sends the same facts to its oracle (POST {oracle
+  // PE}/api/frames/requests), which records a concurrence or a divergence.
+  // A sandbox replica (PE_SANDBOX=1) accepts only off.
+  std::mutex starterMutex;
+  std::condition_variable starterWake;
+  std::deque<Json> starterQueue;
+  std::thread starterThread;
+  bool starterRunning = false;
+  bool starterStop = false;
+  std::string frameStarter = "off", frameOracle;
+  std::map<std::string, std::string> klineFrames;    // kline id -> frame id (this PE's)
+  std::map<std::string, std::string> keyFrames;      // shared key -> frame id (an oracle's)
+  std::map<std::string, std::string> machineIds;     // machine name -> id, from the RE
+  std::vector<Json> pendingRequests;                 // delegate requests for keys not opened yet
+  std::deque<Json> lastStarts;
+  long framesStarted = 0, firingsResumed = 0, framesClosed = 0, concurrences = 0, divergences = 0, undelivered = 0, starterErrors = 0;
+
+  static std::string secrets_dir() {
+    if (const char* d = std::getenv("RE_SECRETS_DIR"); d && *d) return std::string(d) + "/RealityEngine_CI";
+    const char* home = std::getenv("HOME");
+    return std::string(home ? home : ".") + "/.reality-engine/secrets/RealityEngine_CI";
+  }
+  static std::string read_key(const std::string& name) {
+    std::ifstream in(secrets_dir() + "/" + name);
+    std::string key;
+    std::getline(in, key);
+    while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back()))) key.pop_back();
+    return key;
+  }
+  static bool sandbox_replica() {
+    const char* v = std::getenv("PE_SANDBOX");
+    return v && (std::string(v) == "1" || std::string(v) == "true");
+  }
+  static std::string lifecycle_url() {
+    const char* v = std::getenv("LIFECYCLE_URL");
+    std::string url = v ? v : "";
+    while (!url.empty() && url.back() == '/') url.pop_back();
+    return url;
+  }
+
+  // Validates and applies a frameStarter / frameOracle change; the refusal's
+  // status and message, or nothing.
+  std::optional<std::pair<int, std::string>> set_frame_starter(const Json& starter, const Json& oracle) {
+    std::lock_guard<std::mutex> lock(starterMutex);
+    std::string role = starter.is_string() ? starter.as_string() : frameStarter;
+    std::string oracleId = oracle.is_string() ? oracle.as_string() : (oracle.is_null() && starter.is_string() && role != "delegate" ? "" : frameOracle);
+    if (!starter.is_null() && !starter.is_string()) return std::make_pair(400, std::string("frameStarter requires a string"));
+    if (role != "off" && role != "self" && role != "oracle" && role != "delegate")
+      return std::make_pair(400, std::string("frameStarter must be off, self, oracle or delegate"));
+    if (sandbox_replica() && role != "off") return std::make_pair(409, std::string("a sandbox replica starts no frames"));
+    if (role == "delegate" && oracleId.empty()) return std::make_pair(409, std::string("a delegate needs frameOracle"));
+    if (role == "oracle" && read_key("lifecycle-starter-shared.token").empty())
+      return std::make_pair(409, std::string("frameStarter oracle requires its key"));
+    if (role == "self") {
+      const std::string uuid = instance_uuid_of_re();
+      if (uuid.empty() || read_key("lifecycle-starter-" + uuid + ".token").empty())
+        return std::make_pair(409, std::string("frameStarter self requires its key"));
+    }
+    frameStarter = role;
+    frameOracle = role == "delegate" ? oracleId : "";
+    if (role != "off" && !starterRunning) {
+      starterThread = std::thread([this] { starter_loop(); });
+      starterThread.detach();
+      starterRunning = true;
+    }
+    return std::nullopt;
+  }
+
+  // The RE's instance UUID: the K-lines' instance, which a sole-use key is bound to.
+  std::string reInstance;
+  std::string instance_uuid_of_re() {
+    if (!reInstance.empty()) return reInstance;
+    try {
+      Json clock = json::parse(http::get(realityEngineUrl + "/api/engine/clock"));
+      reInstance = clock.at("instance").as_string();
+    } catch (...) {}
+    return reInstance;
+  }
+
+  void enqueue_starter_step(const Json& step) {
+    std::lock_guard<std::mutex> lock(starterMutex);
+    if (frameStarter == "off") return;
+    Json facts = Json::Object{{"stepNumber", step.at("stepNumber")}, {"corpus", step.at("corpus")},
+                              {"klines", step.at("klines")}, {"mergeBatch", step.at("mergeBatch")}};
+    starterQueue.push_back(std::move(facts));
+    starterWake.notify_one();
+  }
+
+  void starter_loop() {
+    for (;;) {
+      Json step;
+      {
+        std::unique_lock<std::mutex> lock(starterMutex);
+        starterWake.wait(lock, [this] { return starterStop || !starterQueue.empty(); });
+        if (starterStop) return;
+        step = std::move(starterQueue.front());
+        starterQueue.pop_front();
+      }
+      try { starter_step(step); } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lock(starterMutex);
+        ++starterErrors;
+        std::cerr << "frame starter: " << e.what() << "\n";
+      }
+    }
+  }
+
+  static std::string frame_key(const std::string& fingerprint, const std::string& machine, const std::string& sequence,
+                               long step, const std::string& reason) {
+    return kline::sha256_hex("re-frame-key/1\n" + fingerprint + "\n" + machine + "\n" + sequence + "\n" +
+                             std::to_string(step) + "\n" + reason + "\n");
+  }
+
+  std::string machine_id_of(const std::string& name) {
+    {
+      std::lock_guard<std::mutex> lock(starterMutex);
+      if (auto it = machineIds.find(name); it != machineIds.end()) return it->second;
+    }
+    std::string id;
+    try {
+      id = json::parse(http::get(realityEngineUrl + "/api/machines/" + path_segment(name) + "/prepared")).at("id").as_string();
+    } catch (...) {}
+    std::lock_guard<std::mutex> lock(starterMutex);
+    if (!id.empty()) machineIds[name] = id;
+    return id;
+  }
+
+  Json lifecycle(const std::string& method, const std::string& path, const Json& body, const std::string& key) {
+    return json::parse(http::request_json(method, lifecycle_url() + path, json::stringify(body),
+                                          {{"Authorization", "Bearer " + key}, {"Content-Type", "application/json"}}));
+  }
+
+  void starter_step(const Json& step) {
+    std::string role, oracleId;
+    {
+      std::lock_guard<std::mutex> lock(starterMutex);
+      role = frameStarter;
+      oracleId = frameOracle;
+    }
+    if (role == "off" || !step.at("klines").is_object()) return;
+    const std::string instance = instance_uuid_of_re();
+    const std::string fingerprint = step.at("corpus").at("fingerprint").as_string();
+    const std::string key = role == "oracle" ? read_key("lifecycle-starter-shared.token")
+                          : role == "self" ? read_key("lifecycle-starter-" + instance + ".token") : std::string();
+    const long stepNumber = static_cast<long>(step.at("stepNumber").as_number());
+    for (const auto& o : step.at("klines").at("opened").array()) {
+      const std::string machine = o.at("focal").at("machine").as_string();
+      const std::string sequence = o.at("focal").at("sequence").as_string("");
+      const std::string reason = o.at("open").at("reason").as_string("departure");
+      const long openStep = static_cast<long>(o.at("open").at("step").as_number());
+      const std::string fk = frame_key(fingerprint, machine, sequence, openStep, reason);
+      Json kline = Json::Object{{"id", o.at("id")}, {"instance", instance},
+                                {"focal", Json::Object{{"machine", machine}, {"machineId", machine_id_of(machine)}, {"sequence", sequence}}},
+                                {"open", o.at("open")}, {"chain", o.at("chain")}, {"continues", o.at("continues")}, {"fedBy", o.at("fedBy")}};
+      if (role == "delegate") { delegate("opened", fk, kline, stepNumber, oracleId); continue; }
+      Json f = lifecycle("POST", "/klines/frames", Json::Object{{"key", fk}, {"kline", kline}, {"corpus", step.at("corpus")}}, key);
+      if (!f.at("frameId").is_string()) { std::lock_guard<std::mutex> lock(starterMutex); ++starterErrors; continue; }
+      std::lock_guard<std::mutex> lock(starterMutex);
+      klineFrames[o.at("id").as_string()] = f.at("frameId").as_string();
+      if (role == "oracle") keyFrames[fk] = f.at("frameId").as_string();
+      ++framesStarted;
+      lastStarts.push_back(Json::Object{{"kline", o.at("id")}, {"key", fk}, {"frameId", f.at("frameId")}, {"step", static_cast<double>(stepNumber)}});
+      while (lastStarts.size() > 64) lastStarts.pop_front();
+    }
+    if (role == "oracle") settle_pending();
+    // A governed firing: each K-line that asserted it, once.
+    for (const auto& op : step.at("mergeBatch").array()) {
+      if (!op.at("governance").is_object()) continue;
+      for (const auto& kid : op.at("klines").is_array() ? op.at("klines").array() : Json::Array{}) {
+        if (role == "delegate") { delegate("firing", "", Json::Object{{"id", kid}}, stepNumber, oracleId); continue; }
+        std::string fid;
+        {
+          std::lock_guard<std::mutex> lock(starterMutex);
+          auto it = klineFrames.find(kid.as_string());
+          if (it == klineFrames.end()) continue;
+          fid = it->second;
+        }
+        Json fired = lifecycle("POST", "/klines/frames/" + fid + "/firings", Json::Object{{"step", static_cast<double>(stepNumber)}, {"op", op}}, key);
+        if (!fired.at("revision").is_string()) continue;
+        Json resumed = lifecycle("POST", "/frames/" + fid + "/continuations/k0/resume", Json::Object{{"generation", 1.0}}, key);
+        if (resumed.at("outcome").is_string()) { std::lock_guard<std::mutex> lock(starterMutex); ++firingsResumed; }
+      }
+    }
+    for (const auto& c : step.at("klines").at("closed").array()) {
+      if (role == "delegate") continue;
+      std::string fid;
+      {
+        std::lock_guard<std::mutex> lock(starterMutex);
+        auto it = klineFrames.find(c.at("id").as_string());
+        if (it == klineFrames.end()) continue;
+        fid = it->second;
+        klineFrames.erase(it);
+      }
+      Json body = Json::Object{{"outcome", c.at("outcome")}, {"reason", c.at("reason")}, {"step", c.at("close").at("step")},
+                               {"difference", c.at("difference")}, {"subsumedBy", c.at("subsumedBy")}};
+      Json closed = lifecycle("POST", "/klines/frames/" + fid + "/close", body, key);
+      if (closed.at("outcome").is_string()) { std::lock_guard<std::mutex> lock(starterMutex); ++framesClosed; }
+    }
+  }
+
+  // A delegate's request to its oracle's PE, resolved through the instance registry.
+  void delegate(const std::string& event, const std::string& fk, const Json& kline, long stepNumber, const std::string& oracleId) {
+    std::string oracleUrl;
+    try {
+      const char* reg = std::getenv("RE_REGISTRY_URL");
+      Json registry = json::parse(http::get(reg ? reg : ""));
+      for (const auto& i : registry.at("instances").array())
+        if (i.at("id").as_string() == oracleId) oracleUrl = i.at("pe_url").as_string();
+    } catch (...) {}
+    try {
+      if (oracleUrl.empty()) throw std::runtime_error("oracle " + oracleId + " is not in the instance registry");
+      http::post_json(oracleUrl + "/api/frames/requests",
+                      json::stringify(Json::Object{{"key", fk}, {"kline", kline.at("id")}, {"instance", instance_uuid_of_re()},
+                                                   {"step", static_cast<double>(stepNumber)}, {"event", event}}));
+    } catch (...) {
+      // Fail closed: recorded as undelivered, and nothing is started.
+      std::lock_guard<std::mutex> lock(starterMutex);
+      ++undelivered;
+    }
+  }
+
+  // POST /api/frames/requests, on an oracle.
+  std::pair<int, Json> frame_request(const Json& body) {
+    std::string fid;
+    {
+      std::lock_guard<std::mutex> lock(starterMutex);
+      if (frameStarter != "oracle") return {409, Json::Object{{"error", "this PE is not an oracle"}}};
+      if (body.at("event").as_string() != "opened") return {200, Json::Object{{"success", true}, {"frame", nullptr}, {"verdict", "pending"}}};
+      auto it = keyFrames.find(body.at("key").as_string());
+      if (it == keyFrames.end()) {
+        pendingRequests.push_back(body);
+        return {200, Json::Object{{"success", true}, {"frame", nullptr}, {"verdict", "pending"}}};
+      }
+      fid = it->second;
+    }
+    return {200, record_concurrence(fid, body)};
+  }
+
+  Json record_concurrence(const std::string& fid, const Json& body) {
+    Json r = lifecycle("POST", "/frames/" + fid + "/concurrences",
+                       Json::Object{{"instance", body.at("instance")}, {"kline", body.at("kline")}, {"key", body.at("key")}},
+                       read_key("lifecycle-starter-shared.token"));
+    const std::string verdict = r.at("verdict").as_string("pending");
+    std::lock_guard<std::mutex> lock(starterMutex);
+    if (verdict == "concurrence") ++concurrences;
+    if (verdict == "divergence") ++divergences;
+    return Json::Object{{"success", true}, {"frame", fid}, {"verdict", verdict}};
+  }
+
+  // Pending delegate requests whose key the oracle has now opened.
+  void settle_pending() {
+    std::vector<std::pair<std::string, Json>> ready;
+    {
+      std::lock_guard<std::mutex> lock(starterMutex);
+      std::vector<Json> keep;
+      for (auto& p : pendingRequests) {
+        auto it = keyFrames.find(p.at("key").as_string());
+        if (it != keyFrames.end()) ready.emplace_back(it->second, p); else keep.push_back(p);
+      }
+      pendingRequests = std::move(keep);
+    }
+    for (auto& [fid, p] : ready) record_concurrence(fid, p);
+  }
+
+  Json frames_started_json() {
+    std::lock_guard<std::mutex> lock(starterMutex);
+    Json::Array last(lastStarts.begin(), lastStarts.end());
+    return Json::Object{{"role", frameStarter}, {"oracle", frameOracle.empty() ? Json(nullptr) : Json(frameOracle)},
+                        {"started", static_cast<double>(framesStarted)}, {"resumed", static_cast<double>(firingsResumed)},
+                        {"closed", static_cast<double>(framesClosed)}, {"concurrences", static_cast<double>(concurrences)},
+                        {"divergences", static_cast<double>(divergences)}, {"undelivered", static_cast<double>(undelivered)},
+                        {"pending", static_cast<double>(pendingRequests.size())}, {"errors", static_cast<double>(starterErrors)},
+                        {"last", last}};
   }
 
   // ── The mutation Source (SURFACE_SPEC "Re-deployment", #972) ──────────────
