@@ -771,6 +771,7 @@ Json CriticalEventSequence::to_json() const {
   if (!schemaVersion.empty()) out["schemaVersion"] = schemaVersion;
   if (!deprecatedAt.empty())  out["deprecatedAt"]  = deprecatedAt;
   if (!replacedBy.empty())    out["replacedBy"]    = replacedBy;
+  if (!bus.empty())           out["bus"]           = bus;
   return out;
 }
 
@@ -858,7 +859,8 @@ int Machine::total_vector_count() const {
   return total;
 }
 ArbiterRule Machine::arbiter_rule() const { return arbiter.get_rule(); }
-MachineTransitionResult Machine::process_input(const Vector& input, std::optional<ComparatorType> overrideType) {
+MachineTransitionResult Machine::process_input(const Vector& input, std::optional<ComparatorType> overrideType,
+                                               const std::map<std::string, Vector>* busInputs) {
   // A registry copy does not perceive reality — see `transitionsInhibited`.
   // Returns the shape of a machine that matched nothing: no sequence results,
   // no output, no state change. Deliberately silent rather than throwing, so
@@ -870,12 +872,30 @@ MachineTransitionResult Machine::process_input(const Vector& input, std::optiona
   }
   std::map<std::string, SequenceResult> seqResults;
   std::map<std::string, std::vector<OutputVector>> seqOutputs;
+  int mainSequences = 0;
   for (auto& [seqId, seq] : sequences) {
+    if (!seq.bus.empty()) {
+      // Bound to a bus: its own input, and kept out of the machine's output.
+      const Vector* in = nullptr;
+      if (busInputs) {
+        auto it = busInputs->find(seq.bus);
+        if (it != busInputs->end()) in = &it->second;
+      }
+      Vector zeros;
+      if (!in) {
+        auto b = buses.find(seq.bus);
+        zeros.assign(b != buses.end() ? static_cast<size_t>(b->second.first.length) : 0, 0.0);
+        in = &zeros;
+      }
+      seqResults[seqId] = seq.transition(*in, overrideType);
+      continue;
+    }
+    ++mainSequences;
     auto result = seq.transition(input, overrideType);
     seqOutputs[seqId] = result.assertedOutputs;
     seqResults[seqId] = std::move(result);
   }
-  auto decision = arbiter.arbitrate(seqOutputs, static_cast<int>(sequences.size()));
+  auto decision = arbiter.arbitrate(seqOutputs, mainSequences);
 
   // The fold, alongside the arbiter's pick. Same inputs the step folds — every
   // asserted output, in the arbiter's canonical order — and the same
@@ -1142,6 +1162,9 @@ void PerceptualSpaceRuntime::add_machine(const Machine& machine) {
   const auto& mapping = *machine.perceptualMapping;
   int needed = std::max(mapping.input.offset + mapping.input.length,
                         mapping.output.offset + mapping.output.length);
+  for (const auto& [_, regions] : machine.buses)
+    needed = std::max({needed, regions.first.offset + regions.first.length,
+                       regions.second.offset + regions.second.length});
   if (needed > space.dimension()) {
     space.grow_to(needed);
   }
@@ -1170,6 +1193,22 @@ void PerceptualSpaceRuntime::add_machine(const Machine& machine) {
     }
   }
 }
+bool PerceptualSpaceRuntime::replace_machine(const Machine& machine) {
+  auto it = machines.find(machine.id);
+  if (it == machines.end() || !machine.perceptualMapping) return false;
+  const auto& mapping = *machine.perceptualMapping;
+  int needed = std::max(mapping.input.offset + mapping.input.length,
+                        mapping.output.offset + mapping.output.length);
+  for (const auto& [_, regions] : machine.buses)
+    needed = std::max({needed, regions.first.offset + regions.first.length,
+                       regions.second.offset + regions.second.length});
+  if (needed > space.dimension()) space.grow_to(needed);
+  it->second = machine;
+  ++mappingVersion;
+  edgesDirty = true;
+  return true;
+}
+
 bool PerceptualSpaceRuntime::remove_machine(const std::string& machineId) {
   bool removed = machines.erase(machineId) > 0;
   if (removed) { ++mappingVersion; edgesDirty = true; }
@@ -1368,6 +1407,7 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
     Machine* machine = nullptr;
     Vector snapshot;
     PerceptualMapping mapping;
+    std::map<std::string, Vector> busSlices;  // bus id -> its input region (#972)
   };
   struct PendingOutput {
     std::string sequenceId;
@@ -1387,13 +1427,19 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
     PerceptualMapping mapping;
     MachineTransitionResult transition;
     std::vector<PendingOutput> pendingOutputs;
+    // A bus-bound CES's outputs, by bus: presented on the bus's output region,
+    // never folded into the machine's own output (#972).
+    std::map<std::string, std::vector<PendingOutput>> busOutputs;
   };
 
   std::vector<MachinePhaseJob> jobs;
   jobs.reserve(machines.size());
   for (auto& [id, m] : machines) {
     auto mapping = *m.perceptualMapping;
-    jobs.push_back({id, &m, space.extract_machine_input(mapping), mapping});
+    std::map<std::string, Vector> busSlices;
+    for (const auto& [busId, regions] : m.buses)
+      busSlices[busId] = space.extract_machine_input(PerceptualMapping{regions.first, regions.second, std::nullopt, std::nullopt});
+    jobs.push_back({id, &m, space.extract_machine_input(mapping), mapping, std::move(busSlices)});
   }
 
   std::vector<MachinePhaseResult> results(jobs.size());
@@ -1405,10 +1451,20 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
   try {
     for (const auto& job : jobs) {
       auto future = pool.submit_reserved([job, overrideType]() mutable {
-      auto transition = job.machine->process_input(job.snapshot, overrideType);
+      auto transition = job.machine->process_input(job.snapshot, overrideType, &job.busSlices);
       std::vector<PendingOutput> pendingOutputs;
+      std::map<std::string, std::vector<PendingOutput>> busOutputs;
+      const auto& seqs = job.machine->sequence_map();
+      for (const auto& [sequenceId, sr] : transition.sequenceResults) {
+        auto sit = seqs.find(sequenceId);
+        if (sit == seqs.end() || sit->second.bus.empty()) continue;
+        for (size_t i = 0; i < sr.assertedOutputs.size(); ++i)
+          busOutputs[sit->second.bus].push_back({sequenceId, i, sr.assertedOutputs[i].vector,
+                                                 sr.assertedOutputs[i].provenance, std::string()});
+      }
       if (transition.arbiterMetadata.shouldOutput) {
         for (const auto& [sequenceId, sr] : transition.sequenceResults) {
+          if (auto sit = seqs.find(sequenceId); sit != seqs.end() && !sit->second.bus.empty()) continue;
           for (size_t i = 0; i < sr.assertedOutputs.size(); ++i) {
             std::string poAction;
             auto actionIt = sr.assertedOutputs[i].metadata.find("action");
@@ -1426,7 +1482,8 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
         std::move(job.snapshot),
         job.mapping,
         std::move(transition),
-        std::move(pendingOutputs)
+        std::move(pendingOutputs),
+        std::move(busOutputs)
       };
       });
       --unsubmitted;
@@ -1505,6 +1562,35 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
   std::vector<MachineFirings> stepFirings;
   stepFirings.reserve(results.size());
   for (auto& result : results) {
+    // A bus-bound CES presents on its bus's output region, as an entry of its
+    // own, folded under `or` (one output is itself), whether or not the
+    // machine's main CESs output anything (SURFACE_SPEC "Re-deployment").
+    for (const auto& [busId, outs] : result.busOutputs) {
+      auto mit = machines.find(result.id);
+      if (mit == machines.end() || outs.empty()) continue;
+      auto bit = mit->second.buses.find(busId);
+      if (bit == mit->second.buses.end()) continue;
+      std::vector<Vector> values;
+      std::set<std::string> seqIds;
+      std::vector<std::string> provenance;
+      for (const auto& po : outs) {
+        values.push_back(po.values);
+        seqIds.insert(po.sequenceId);
+        for (const auto& p : po.provenance)
+          if (std::find(provenance.begin(), provenance.end(), p) == provenance.end()) provenance.push_back(p);
+      }
+      auto folded = fold_outputs(values, OutputMergeTransformation::Or, std::nullopt);
+      if (!folded) continue;
+      MergeOperation busOp;
+      busOp.region = bit->second.second;
+      busOp.machineId = result.id;
+      busOp.machineName = mit->second.name;
+      busOp.outputMergeTransformation = OutputMergeTransformation::Or;
+      busOp.values = *folded;
+      busOp.sequenceIds.assign(seqIds.begin(), seqIds.end());
+      busOp.provenance = provenance;
+      step.mergeBatch.push_back(std::move(busOp));
+    }
     // Presenting the machine's output is the Reality Engine's job and the last
     // thing it does in a machine's atomic step. Done here, in the serialised
     // build after the domain-worker futures have joined above — the fold is per
@@ -2717,6 +2803,16 @@ Machine load_machine_from_json_string(const std::string& raw,
   if (m.at("matchAlgorithm").is_string()) machine.matchAlgorithm = comparator_from_string(m.at("matchAlgorithm").as_string());
   machine.outputMergeTransformation = outputMerge;
   if (m.at("metadata").is_object()) machine.metadata = m.at("metadata").object();
+  // `mutation-bus` interconnections (SURFACE_SPEC "Re-deployment", #972).
+  for (const auto& ic : m.at("metadata").at("interconnections").is_array()
+                            ? m.at("metadata").at("interconnections").array() : Json::Array{}) {
+    if (ic.at("type").as_string() != "mutation-bus") continue;
+    const std::string busId = ic.at("id").as_string();
+    if (busId.empty() || !ic.at("busInputRegion").is_object() || !ic.at("busOutputRegion").is_object())
+      throw std::runtime_error("mutation-bus interconnection needs id, busInputRegion and busOutputRegion");
+    machine.buses[busId] = {parse_region(ic.at("busInputRegion")), parse_region(ic.at("busOutputRegion"))};
+    if (ic.at("role").as_string() == "notification") machine.notificationBus = busId;
+  }
   if (m.at("inputSequences").is_array()) machine.metadata["inputSequences"] = m.at("inputSequences");
   for (const auto& sj : m.at("sequences").is_array() ? m.at("sequences").array() : Json::Array{}) {
     CriticalEventSequence seq(sj.at("name").as_string("unnamed"), sj.at("id").as_string(make_id("sequence")));
@@ -2725,6 +2821,11 @@ Machine load_machine_from_json_string(const std::string& raw,
     if (sj.at("schemaVersion").is_string()) seq.schemaVersion = sj.at("schemaVersion").as_string();
     if (sj.at("deprecatedAt").is_string()) seq.deprecatedAt = sj.at("deprecatedAt").as_string();
     if (sj.at("replacedBy").is_string())   seq.replacedBy   = sj.at("replacedBy").as_string();
+    if (sj.at("bus").is_string()) {
+      seq.bus = sj.at("bus").as_string();
+      if (!machine.buses.count(seq.bus))
+        throw std::runtime_error("sequence " + seq.id + " binds unknown bus " + seq.bus);
+    }
     for (const auto& vj : sj.at("events").is_array() ? sj.at("events").array() : Json::Array{}) {
       std::vector<VectorElement> elems;
       for (const auto& ej : vj.at("elements").is_array() ? vj.at("elements").array() : Json::Array{}) {

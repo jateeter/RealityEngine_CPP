@@ -1683,6 +1683,44 @@ void Tracker::on_machine_removed(const std::string& machineName) {
   persist_step(lines);
 }
 
+void Tracker::on_machine_redeployed(const std::string& machineName, const std::set<std::string>& changed,
+                                    const std::set<std::string>& removed) {
+  begin_if_pending();
+  if (!controls_.capture || changed.empty()) return;
+  const auto hit = [&](const std::string& m, const std::string& s) { return m == machineName && changed.count(s) > 0; };
+  std::vector<Json> lines;
+  std::vector<Open> keep;
+  std::vector<Open> gone;
+  for (auto& kl : open_) (hit(kl.machine, kl.sequence) ? gone : keep).push_back(std::move(kl));
+  std::sort(gone.begin(), gone.end(), [](const Open& a, const Open& b) {
+    return std::tie(a.sequence, a.open.step) < std::tie(b.sequence, b.open.step);
+  });
+  for (const auto& kl : gone) {
+    const Stamp close = stamp(tick_(), lastStep_ < 0 ? 0 : lastStep_, lastCommit_);
+    closed_[kl.id] = {kl.machine, kl.sequence, kl.open.step, close.step};
+    lines.push_back(build_record(kl, "interrupted", "machine-redeployed", close, nullptr, "", close.step, true));
+  }
+  open_ = std::move(keep);
+  std::vector<Sustain> sk;
+  for (const auto& s : sustain_) {
+    if (!hit(s.machine, s.sequence)) { sk.push_back(s); continue; }
+    lines.push_back(Json::Object{{"format", "re-kline-event/1"}, {"kline", s.id}, {"event", "sustain-end"},
+                                 {"through", static_cast<double>(s.through)},
+                                 {"at", stamp(tick_(), lastStep_ < 0 ? 0 : lastStep_, lastCommit_).json()}});
+  }
+  sustain_ = std::move(sk);
+  carries_.erase(std::remove_if(carries_.begin(), carries_.end(),
+                                [&](const Carry& c) { return hit(c.machine, c.sequence); }),
+                 carries_.end());
+  drop_dead_chains();
+  if (auto it = current_.find(machineName); it != current_.end()) {
+    auto& list = it->second;
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [&](const ActiveEntry& e) { return removed.count(e.sequence) > 0; }),
+               list.end());
+  }
+  persist_step(lines);
+}
 
 Json Tracker::checkpoint_json() const {
   Json::Array open;

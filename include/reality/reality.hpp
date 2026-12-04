@@ -268,6 +268,11 @@ public:
   std::string schemaVersion;
   std::string deprecatedAt;
   std::string replacedBy;
+  // The `mutation-bus` interconnection this CES is bound to, or empty: a bound
+  // CES reads that edge's busInputRegion and writes its busOutputRegion
+  // instead of the machine's perceptualMapping (SURFACE_SPEC "Re-deployment",
+  // RealityEngine_CI#972).
+  std::string bus;
 
   bool is_deprecated() const { return !deprecatedAt.empty(); }
   // Days elapsed since the sequence was deprecated (0 when not set or unparseable).
@@ -373,6 +378,10 @@ public:
   Json declared = nullptr;
   std::string assetId;
   std::string envelopeId;
+  // The machine's `mutation-bus` interconnections by id: (busInputRegion,
+  // busOutputRegion). Its notification cell is the `notification` one's.
+  std::map<std::string, std::pair<RegionMapping, RegionMapping>> buses;
+  std::string notificationBus;
 
   Machine(std::string machineName = "unnamed",
           std::string machineDescription = "",
@@ -390,7 +399,11 @@ public:
   int sequence_count() const;
   int total_vector_count() const;
   ArbiterRule arbiter_rule() const;
-  MachineTransitionResult process_input(const Vector& input, std::optional<ComparatorType> overrideType = std::nullopt);
+  // A bus-bound CES transitions on its bus's input from BUSINPUTS (zeros when
+  // absent), and its outputs are left out of the arbiter and the fold: the
+  // step presents them on the bus's output region (#972).
+  MachineTransitionResult process_input(const Vector& input, std::optional<ComparatorType> overrideType = std::nullopt,
+                                        const std::map<std::string, Vector>* busInputs = nullptr);
   void reset();
   Json to_json(bool full = false) const;
 
@@ -875,6 +888,10 @@ public:
   size_t event_bus_subscription_count() const;
   void add_machine(const Machine& machine);
   bool remove_machine(const std::string& machineId);
+  // A re-deployment (#972): MACHINE replaces the running machine with its id in
+  // one assignment, keeping the activity it carries (already synchronized by
+  // the caller). False when no machine has that id.
+  bool replace_machine(const Machine& machine);
   // The machine as it is *running*, Reality Event activation included.
   //
   // add_machine keeps two copies: one in the server's machine registry and one

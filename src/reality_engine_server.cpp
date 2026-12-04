@@ -154,6 +154,9 @@ public:
         }
       } else {
         arbitrationSteps.clear();
+        // A reset releases every prepared re-deployment (SURFACE_SPEC "Re-deployment").
+        std::lock_guard<std::mutex> lock(preparedMutex);
+        prepared.clear();
       }
       // Snapshot retention (#287): every retained step's active list,
       // contributions and clock, whether or not K-line capture is on.
@@ -167,9 +170,16 @@ public:
       // K-lines that closed at this step are stored before its completion is
       // published (#603): the same place arbitration retention commits.
       capture_klines(step);
-      // The step reports its corpus whatever capture says (#972).
+      // The step reports its corpus whatever capture says (#972), and the
+      // re-deployments swapped in before it.
       if (step >= 0) {
         try { refresh_corpus_facts(); } catch (const std::exception& e) { kline_failed(e); }
+        redeployedStep = step;
+        redeployedAtStep = std::move(pendingRedeployed);
+        pendingRedeployed.clear();
+        std::stable_sort(redeployedAtStep.begin(), redeployedAtStep.end(), [](const Json& a, const Json& b) {
+          return a.at("machine").as_string() < b.at("machine").as_string();
+        });
       }
       completedStep = step;
       stepCommitted.notify_all();
@@ -1220,6 +1230,133 @@ public:
       remove_machine(req.pathParams.at("id"));
       add_machine(updated);
       return ok(Json::Object{{"success", true}, {"machine", updated.to_json(true)}});
+    });
+    // Re-deployment (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972):
+    // prepare a new form off the step path, then swap it in between steps with
+    // its activity taken from the live machine.
+    server.route("POST", "/api/machines/:id/prepare", [this](const http::Request& req) {
+      auto body = parse_body(req);
+      if (!body.at("form").is_object()) return http::error_response("body needs a form", 400);
+      std::string id;
+      std::string from;
+      std::string liveName;
+      {
+        std::shared_lock<std::shared_mutex> registryLock(registryMutex);
+        id = resolve_machine_id(req.pathParams.at("id"));
+        if (id.empty()) return http::error_response("Machine not found", 404);
+        if (cloneSpace.is_clone(id)) return clone_refused();
+        const Machine& live = machines.at(id);
+        liveName = live.name;
+        from = kline::sha256_hex(kline::jcs(live.declared));
+      }
+      Machine m;
+      try {
+        m = load_machine_from_json_string(json::stringify(body.at("form")), id);
+      } catch (const NotDisjoint& e) {
+        return not_disjoint(e);
+      } catch (const std::exception& e) {
+        return http::error_response(e.what(), 400);
+      }
+      if (m.name != liveName)
+        return http::error_response("a re-deployment keeps the machine's name", 422);
+      if (!m.perceptualMapping) return http::error_response("a re-deployed machine needs a perceptualMapping", 400);
+      const std::string digest = kline::sha256_hex(kline::jcs(m.declared));
+      std::lock_guard<std::mutex> lock(preparedMutex);
+      auto& held = prepared[id];
+      if (std::none_of(held.begin(), held.end(), [&](const auto& p) { return p.first == digest; }))
+        held.emplace_back(digest, std::move(m));
+      return ok(Json::Object{{"success", true}, {"machine", liveName}, {"from", from}, {"digest", digest}});
+    });
+    server.route("GET", "/api/machines/:id/prepared", [this](const http::Request& req) {
+      std::shared_lock<std::shared_mutex> registryLock(registryMutex);
+      const std::string id = resolve_machine_id(req.pathParams.at("id"));
+      if (id.empty()) return http::error_response("Machine not found", 404);
+      Json::Array digests;
+      {
+        std::lock_guard<std::mutex> lock(preparedMutex);
+        if (auto it = prepared.find(id); it != prepared.end())
+          for (const auto& [d, _] : it->second) digests.emplace_back(d);
+      }
+      const Machine& live = machines.at(id);
+      return ok(Json::Object{{"machine", live.name}, {"live", kline::sha256_hex(kline::jcs(live.declared))},
+                             {"prepared", digests}});
+    });
+    server.route("POST", "/api/machines/:id/swap", [this](const http::Request& req) {
+      auto body = parse_body(req);
+      const std::string digest = body.at("digest").as_string();
+      if (digest.empty()) return http::error_response("body needs a digest", 400);
+      std::unique_lock<std::shared_mutex> registryLock(registryMutex);
+      std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
+      const std::string id = resolve_machine_id(req.pathParams.at("id"));
+      if (id.empty()) return http::error_response("Machine not found", 404);
+      Machine next;
+      {
+        std::lock_guard<std::mutex> lock(preparedMutex);
+        auto it = prepared.find(id);
+        auto pit = it == prepared.end() ? decltype(it->second.begin())() : it->second.begin();
+        bool found = false;
+        if (it != prepared.end())
+          for (pit = it->second.begin(); pit != it->second.end(); ++pit)
+            if (pit->first == digest) { found = true; break; }
+        if (!found) return http::error_response("no prepared form " + digest, 409);
+        next = std::move(pit->second);
+        it->second.erase(pit);
+        if (it->second.empty()) prepared.erase(it);
+      }
+      const Machine* live = spaceRuntime.running_machine(id);
+      if (!live) return http::error_response("Machine not running", 409);
+      const std::string from = kline::sha256_hex(kline::jcs(live->declared));
+      // Synchronize with the current internment: each event takes its activity
+      // from the live machine, matched by sequence and event id; a sequence or
+      // event the live form did not have starts at rest.
+      std::set<std::string> changed, removed;
+      std::map<std::string, std::string> liveForms;
+      for (const auto& sj : live->declared.at("sequences").is_array() ? live->declared.at("sequences").array() : Json::Array{})
+        liveForms[sj.at("id").as_string()] = kline::jcs(sj);
+      std::set<std::string> nextIds;
+      for (const auto& sj : next.declared.at("sequences").is_array() ? next.declared.at("sequences").array() : Json::Array{}) {
+        const std::string sid = sj.at("id").as_string();
+        nextIds.insert(sid);
+        auto lf = liveForms.find(sid);
+        if (lf != liveForms.end() && lf->second != kline::jcs(sj)) changed.insert(sid);
+      }
+      for (const auto& [sid, _] : liveForms) if (!nextIds.count(sid)) { changed.insert(sid); removed.insert(sid); }
+      const auto& liveSeqs = live->sequence_map();
+      for (auto& [sid, seq] : next.sequences_for_restore()) {
+        auto ls = liveSeqs.find(sid);
+        if (ls == liveSeqs.end()) { seq.reset(); continue; }
+        const auto& liveEvents = ls->second.event_map();
+        for (auto& [eid, ev] : seq.events_for_restore()) {
+          auto le = liveEvents.find(eid);
+          if (le == liveEvents.end()) {
+            ev.isInitial ? ev.set_active() : ev.clear_active();
+            ev.clear_was_just_matched();
+            continue;
+          }
+          if (le->second.is_active()) {
+            auto chain = le->second.provenance_chain();
+            if (!chain.empty()) chain.pop_back();
+            ev.set_active(chain);
+          } else {
+            ev.clear_active();
+          }
+          le->second.was_just_matched() ? ev.set_was_just_matched() : ev.clear_was_just_matched();
+        }
+      }
+      next.sourceFile = live->sourceFile;
+      next.outputMergeLocked = live->outputMergeLocked;
+      if (klines && klines->controls().capture) {
+        try { klines->on_machine_redeployed(live->name, changed, removed); }
+        catch (const std::exception& e) { kline_failed(e); }
+      }
+      const std::string name = next.name;
+      const std::string to = kline::sha256_hex(kline::jcs(next.declared));
+      Machine registryCopy = next;
+      registryCopy.transitionsInhibited = true;
+      spaceRuntime.replace_machine(next);  // the pointer swap: one assignment under the step's lock
+      machines[id] = std::move(registryCopy);
+      pendingRedeployed.push_back(Json::Object{{"machine", name}, {"from", from}, {"to", to}});
+      return ok(Json::Object{{"success", true}, {"machine", name}, {"from", from}, {"to", to}});
     });
     server.route("DELETE", "/api/machines/:id", [this](const http::Request& req) {
       std::unique_lock<std::shared_mutex> registryLock(registryMutex);
@@ -2550,10 +2687,12 @@ private:
     std::string fingerprint;
     bool capture = false;
     kline::Tracker::StepDelta delta;
+    Json::Array redeployed;
   };
   StepFacts step_facts(long step) const {
     StepFacts f;
     f.fingerprint = corpusFingerprint;
+    if (redeployedStep == step) f.redeployed = redeployedAtStep;
     f.capture = klines && klines->controls().capture;
     if (f.capture && klines->last_delta().step == step) f.delta = klines->last_delta();
     return f;
@@ -2565,7 +2704,7 @@ private:
                                                 {"closed", f.delta.closed},
                                                 {"sustainEnded", f.delta.sustainEnded}})
                             : Json(nullptr);
-    o["redeployed"] = Json::Array{};
+    o["redeployed"] = f.redeployed;
     Json& batch = o["mergeBatch"];
     if (!batch.is_array()) return;
     for (auto& op : batch.array()) {
@@ -3032,6 +3171,32 @@ private:
   std::unique_ptr<kline::Tracker> klines;
   std::string corpusFingerprint;
   long fingerprintVersion = -1;
+  // Re-deployment (#972): prepared forms by machine id, in arrival order, and
+  // the swaps reported on the next committed step.
+  std::mutex preparedMutex;
+  std::map<std::string, std::vector<std::pair<std::string, Machine>>> prepared;
+  Json::Array pendingRedeployed;
+  Json::Array redeployedAtStep;
+  long redeployedStep = -2;
+
+  // A route's :id is a machine id or its corpus name (SURFACE_SPEC
+  // "Re-deployment"). Caller holds registryMutex.
+  std::string resolve_machine_id(const std::string& raw) const {
+    // Path parameters arrive percent-encoded; a name usually has spaces.
+    std::string key;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i] == '%' && i + 2 < raw.size() && std::isxdigit(static_cast<unsigned char>(raw[i + 1])) &&
+          std::isxdigit(static_cast<unsigned char>(raw[i + 2]))) {
+        key += static_cast<char>(std::stoi(raw.substr(i + 1, 2), nullptr, 16));
+        i += 2;
+      } else {
+        key += raw[i];
+      }
+    }
+    if (machines.count(key)) return key;
+    for (const auto& [id, m] : machines) if (m.name == key) return id;
+    return std::string();
+  }
   // Arbitration retention keyed by step (#296). Off by default: GET
   // /api/arbitration answers in its legacy shape and nothing is kept per step.
   // On, each committed step's records are kept under its step number, stamped
