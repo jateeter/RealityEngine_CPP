@@ -4110,14 +4110,18 @@ private:
   // The binding cache (option A, RealityEngine_CI#972): one entry per machine
   // that has needed one, filled by GET /api/machines/:id on the RE the first
   // time, never the corpus. Returns null when the fill fails.
-  Json lookup_machine(const std::string& machineId) {
+  // ANSWERED, when given, says whether the RE answered (a 404 answers: the
+  // machine is not held, a no-binding drop) or could not be asked (a cold one).
+  Json lookup_machine(const std::string& machineId, bool* answered = nullptr) {
+    if (answered) *answered = false;
     {
       std::lock_guard<std::mutex> lock(bindingCacheMutex);
       auto it = bindingCache.find(machineId);
-      if (it != bindingCache.end()) return it->second;
+      if (it != bindingCache.end()) { if (answered) *answered = true; return it->second; }
     }
     try {
       Json body = json::parse(http::get(realityEngineUrl + "/api/machines/" + path_segment(machineId)));
+      if (answered) *answered = body.at("machine").is_object() || body.at("error").is_string();
       Json machine = body.at("machine");
       if (!machine.is_object()) return nullptr;
       std::lock_guard<std::mutex> lock(bindingCacheMutex);
@@ -4288,12 +4292,15 @@ private:
       }
       std::string machineId = op.at("machineId").as_string();
       // Only a governed entry needs its machine, filled on demand.
-      const Json machine = lookup_machine(machineId);
+      bool answered = false;
+      const Json machine = lookup_machine(machineId, &answered);
       if (!machine.is_object()) {
-        // The fill failed, so the drop says nothing about the machine's
-        // binding: droppedCatalogCold, never droppedNoDispatch
-        // (RealityEngine_LSP#63; SURFACE_SPEC "Trigger status").
-        ++summary.droppedCatalogCold;
+        // A fill that failed says nothing about the machine's binding:
+        // droppedCatalogCold (RealityEngine_LSP#63). The RE answering that it
+        // holds no such machine is a no-binding drop (SURFACE_SPEC "Trigger
+        // status").
+        if (answered) ++summary.droppedNoDispatch;
+        else ++summary.droppedCatalogCold;
         continue;
       }
       const Json& md = machine.at("metadata");
