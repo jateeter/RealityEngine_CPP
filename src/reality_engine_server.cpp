@@ -1278,8 +1278,11 @@ public:
           for (const auto& [d, _] : it->second) digests.emplace_back(d);
       }
       const Machine& live = machines.at(id);
-      return ok(Json::Object{{"machine", live.name}, {"live", kline::sha256_hex(kline::jcs(live.declared))},
-                             {"prepared", digests}});
+      Json cell = nullptr;
+      if (auto b = live.buses.find(live.notificationBus); b != live.buses.end())
+        cell = static_cast<double>(b->second.first.offset);
+      return ok(Json::Object{{"machine", live.name}, {"id", id}, {"notificationCell", cell},
+                             {"live", kline::sha256_hex(kline::jcs(live.declared))}, {"prepared", digests}});
     });
     server.route("POST", "/api/machines/:id/swap", [this](const http::Request& req) {
       auto body = parse_body(req);

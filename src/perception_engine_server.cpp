@@ -1,6 +1,7 @@
 #include "reality/http.hpp"
 #include "reality/participant_clock.hpp"
 #include "reality/isre.hpp"
+#include "reality/kline.hpp"
 #include "reality/mqtt_bridge.hpp"
 #include "reality/reality.hpp"
 #include "reality/vector_aggregator.hpp"
@@ -1060,6 +1061,44 @@ public:
       if (!found) return http::error_response("No sensor source with sensorId \"" + req.pathParams.at("sensorId") + "\"", 404);
       broadcast_state();
       return ok(Json::Object{{"success", true}, {"sensorId", req.pathParams.at("sensorId")}, {"timestamp", static_cast<double>(now_ms())}});
+    });
+    // The machine's `mutation` Source (SURFACE_SPEC "Re-deployment",
+    // RealityEngine_CI#972). The body is the mutation, opaque to the PE: it is
+    // handed to the RE to prepare, and the Source announces it at the next step.
+    server.route("POST", "/api/machines/:id/mutation", [this](const http::Request& req) {
+      const std::string seg = path_segment(url_decoded(req.pathParams.at("id")));
+      // The RE names the machine (by id or name) and its notification cell,
+      // without side effects, before anything is prepared.
+      Json machine;
+      try {
+        machine = json::parse(http::get(realityEngineUrl + "/api/machines/" + seg + "/prepared"));
+      } catch (const std::exception& e) {
+        return http::error_response(e.what(), 502);
+      }
+      if (!machine.at("machine").is_string()) return http::error_response("Machine not found", 404);
+      const int cell = static_cast<int>(machine.at("notificationCell").as_number(-1));
+      if (cell < 0) return http::error_response("machine declares no notification cell", 409);
+      Json answer;
+      try {
+        answer = json::parse(http::post_json(realityEngineUrl + "/api/machines/" + seg + "/prepare", req.body));
+      } catch (const std::exception& e) {
+        return http::error_response(e.what(), 502);
+      }
+      const std::string digest = answer.at("digest").as_string();
+      if (digest.empty()) return http::json_response(json::stringify(answer), re_refusal_status(answer));
+      const std::string name = machine.at("machine").as_string();
+      std::string sourceId;
+      {
+        std::lock_guard<std::mutex> lock(mutationMutex);
+        MutationSource& src = mutationSources[name];
+        src.id = "mutation-" + kline::sha256_hex(name).substr(0, 16);
+        src.machineId = machine.at("id").as_string();
+        src.cell = cell;
+        src.queue.push_back(digest);
+        sourceId = src.id;
+      }
+      return http::json_response(json::stringify(Json::Object{{"success", true}, {"machine", name},
+                                                              {"digest", digest}, {"source", sourceId}}), 202);
     });
     server.route("GET", "/api/machines", [this](const http::Request&) {
       try {
@@ -3512,6 +3551,9 @@ private:
       // A re-deployment moves the corpus fingerprint; until the per-machine
       // notice (#972, B2) the whole binding cache goes with it.
       observe_corpus(parsed);
+      // Step k has committed: the mutation Sources inject here, during the
+      // fold, before ISRE(k+1) is presented (#972).
+      inject_mutations();
       // Built outside stateMutex: a fallback lookup may call the RE.
       auto osreFold = osre_fold_cells(parsed);
       {
@@ -3954,6 +3996,104 @@ private:
     std::map<int, OsreFoldCell> cells;
     for (auto& [cell, entry] : byCell) cells[cell] = OsreFoldCell{entry.first, entry.second};
     return cells;
+  }
+
+  // ── The mutation Source (SURFACE_SPEC "Re-deployment", #972) ──────────────
+  struct MutationSource {
+    std::string id;
+    std::string machineId;
+    int cell = -1;
+    std::vector<std::string> queue;  // prepared digests, in acceptance order
+    bool presenting = false;         // its 1.0 is in the ISRE being presented
+    long swapsRefused = 0;
+  };
+  std::mutex mutationMutex;
+  std::map<std::string, MutationSource> mutationSources;  // by machine name
+
+  // A refusal the RE answered, with the status its message names (the client
+  // returns bodies, not statuses).
+  static int re_refusal_status(const Json& answer) {
+    const std::string e = answer.at("error").as_string();
+    if (e == "Machine not found") return 404;
+    if (e.rfind("a clone", 0) == 0 || e.rfind("no prepared form", 0) == 0) return 409;
+    if (e.find("not disjoint") != std::string::npos || e.find("keeps the machine's name") != std::string::npos) return 422;
+    return 400;
+  }
+
+  static std::string url_decoded(const std::string& raw) {
+    std::string out;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i] == '%' && i + 2 < raw.size() && std::isxdigit(static_cast<unsigned char>(raw[i + 1])) &&
+          std::isxdigit(static_cast<unsigned char>(raw[i + 2]))) {
+        out += static_cast<char>(std::stoi(raw.substr(i + 1, 2), nullptr, 16));
+        i += 2;
+      } else {
+        out += raw[i];
+      }
+    }
+    return out;
+  }
+
+  // Runs once per push, after the RE answered step k and before ISRE(k+1) is
+  // presented by the next push:
+  //  1. a Source that presented in the step just answered withdraws (write
+  //     once, never 0.0: the machine's clearer ends the notice);
+  //  2. each Source with prepared digests asks its RE to swap them in, in
+  //     acceptance order, drops its machine's binding cache entry, and
+  //     presents 1.0 on its notification cell in the next ISRE.
+  void inject_mutations() {
+    std::vector<std::pair<std::string, MutationSource>> work;
+    {
+      std::lock_guard<std::mutex> lock(mutationMutex);
+      for (auto& [name, src] : mutationSources) {
+        if (src.presenting) {
+          std::lock_guard<std::mutex> sl(stateMutex);
+          engine.remove_source(src.id);
+          src.presenting = false;
+        }
+        if (!src.queue.empty()) work.emplace_back(name, src);
+        src.queue.clear();
+      }
+    }
+    for (auto& [name, src] : work) {
+      bool swapped = false;
+      long refused = 0;
+      for (const auto& digest : src.queue) {
+        try {
+          Json answer = json::parse(http::post_json(realityEngineUrl + "/api/machines/" + path_segment(name) + "/swap",
+                                                    json::stringify(Json::Object{{"digest", digest}})));
+          if (answer.at("success").as_bool(false)) swapped = true;
+          else ++refused;
+        } catch (...) {
+          ++refused;
+        }
+      }
+      if (swapped) {
+        std::lock_guard<std::mutex> lock(bindingCacheMutex);
+        bindingCache.erase(src.machineId);
+      }
+      std::lock_guard<std::mutex> lock(mutationMutex);
+      MutationSource& live = mutationSources[name];
+      live.swapsRefused += refused;
+      if (!swapped) continue;
+      SourceConfig s;
+      s.kind = "sensor";
+      s.id = live.id;
+      s.name = "mutation: " + name;
+      s.region = RegionMapping{live.cell, 1};
+      s.sensorId = live.id;
+      s.lastValue = Vector{1.0};
+      s.lastUpdated = now_ms();
+      s.ttlMs = 86400000;
+      s.origin = "mutation";
+      s.active = true;
+      {
+        std::lock_guard<std::mutex> sl(stateMutex);
+        engine.remove_source(s.id);
+        engine.add_source(s);
+      }
+      live.presenting = true;
+    }
   }
 
   // One URL path segment, percent-encoded (RFC 3986 unreserved kept).
