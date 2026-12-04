@@ -4211,6 +4211,8 @@ private:
         }
         Json fired = lifecycle("POST", "/klines/frames/" + fid + "/firings", Json::Object{{"step", static_cast<double>(stepNumber)}, {"op", op}}, key);
         if (!fired.at("revision").is_string()) continue;
+        // k0 is resumed once, at the frame's first firing; later firings are recorded only.
+        if (fired.at("frame").at("firings").as_number() != 1) continue;
         Json resumed = lifecycle("POST", "/frames/" + fid + "/continuations/k0/resume", Json::Object{{"generation", 1.0}}, key);
         if (resumed.at("outcome").is_string()) { std::lock_guard<std::mutex> lock(starterMutex); ++firingsResumed; }
       }
