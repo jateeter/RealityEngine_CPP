@@ -260,6 +260,17 @@ public:
   // Exposed for tests: the K-line ids open and sustaining now.
   std::vector<std::string> open_ids() const;
 
+  // The last captured step's K-line delta and what asserted at it, for the
+  // step response (SURFACE_SPEC "The step's K-line delta", "What each entry
+  // reports about its fold"; RealityEngine_CI#972). `step` is -1 until a step
+  // is captured.
+  struct StepDelta {
+    long step = -1;
+    Json::Array opened, closed, sustainEnded;
+    std::map<std::pair<std::string, std::string>, std::string> asserted;  // (machine, sequence) -> id
+  };
+  const StepDelta& last_delta() const { return delta_; }
+
 private:
   struct PathEntry {
     std::string sequence;  // a flow K-line's entries name their sequence (reading 18)
@@ -345,6 +356,7 @@ private:
   std::string fingerprint_;
   long lastStep_ = -1;
   long long lastCommit_ = 0;
+  StepDelta delta_;
 
   std::vector<Open> open_;
   std::vector<Sustain> sustain_;

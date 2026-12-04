@@ -518,6 +518,10 @@ struct MergeOperation {
   // does not declare an id for, so sorting on that gave three runtimes three
   // orders over identical content (RealityEngine_CI#374).
   std::string machineName;
+  // The transformation the fold applied to produce `values`, so a PE folds
+  // without a copy of the machine catalog (SURFACE_SPEC "What each entry
+  // reports about its fold"; RealityEngine_CI#972).
+  OutputMergeTransformation outputMergeTransformation = OutputMergeTransformation::Or;
   // The CESs whose completed Reality Events folded into `values` — sorted and
   // deduplicated. Replaces the scalar sequenceId: one operation now covers the
   // whole machine, so there is no single firing to name, and collapsing the set

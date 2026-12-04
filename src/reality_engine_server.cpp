@@ -167,6 +167,10 @@ public:
       // K-lines that closed at this step are stored before its completion is
       // published (#603): the same place arbitration retention commits.
       capture_klines(step);
+      // The step reports its corpus whatever capture says (#972).
+      if (step >= 0) {
+        try { refresh_corpus_facts(); } catch (const std::exception& e) { kline_failed(e); }
+      }
       completedStep = step;
       stepCommitted.notify_all();
     };
@@ -1625,6 +1629,7 @@ public:
       if (!s) return ok(Json::Object{{"done", true}, {"success", true}});
       Json stepJson = to_json(*s);
       stepJson.object()["clock"] = clock_json(lastCommit.lamport, lastCommit.commit, s->stepNumber);
+      apply_step_facts(stepJson, step_facts(s->stepNumber));
       return ok(Json::Object{{"success", true}, {"step", stepJson}});
     });
     server.route("POST", "/api/perceptual-simulation/reset", [this](const http::Request&) {
@@ -1815,10 +1820,12 @@ public:
 
       SimulationStep step;
       InstanceClock::Stamp committedAt;
+      StepFacts facts;
       {
         std::lock_guard<std::mutex> lock(spaceRuntimeMutex);
         step = spaceRuntime.process_immediate(assembled, overrideType);
         committedAt = lastCommit;
+        facts = step_facts(step.stepNumber);
         perception.perceptual_space().set_vector(step.perceptualSpace);
       }
       // Subset selector (RealityEngine_CI#367). Absent => the full step, on the
@@ -1846,6 +1853,7 @@ public:
       // The committed step's clock, so a PE can key what it records by the
       // RE's (instance, commit) (SURFACE_SPEC "Identity, clock and parity").
       out.object()["clock"] = clock_json(committedAt.lamport, committedAt.commit, step.stepNumber);
+      apply_step_facts(out, facts);
       if (sseHub) sseHub->broadcast(json::stringify(out));
       return ok(out);
     });
@@ -2532,6 +2540,50 @@ private:
     corpusFingerprint = kline::corpus_fingerprint(declared);
     klines->set_longest_path(longest);
     fingerprintVersion = spaceRuntime.mapping_version();
+  }
+
+  // What the step reports beside its clock (SURFACE_SPEC 1.3.0, #972): the
+  // corpus it ran under, its K-line delta, what was re-deployed before it, and
+  // on each merge entry the K-lines that asserted it. Taken under
+  // spaceRuntimeMutex with the step, applied to the response after.
+  struct StepFacts {
+    std::string fingerprint;
+    bool capture = false;
+    kline::Tracker::StepDelta delta;
+  };
+  StepFacts step_facts(long step) const {
+    StepFacts f;
+    f.fingerprint = corpusFingerprint;
+    f.capture = klines && klines->controls().capture;
+    if (f.capture && klines->last_delta().step == step) f.delta = klines->last_delta();
+    return f;
+  }
+  static void apply_step_facts(Json& out, const StepFacts& f) {
+    auto& o = out.object();
+    o["corpus"] = Json::Object{{"algorithm", "sha256/resident-declared-v1"}, {"fingerprint", f.fingerprint}};
+    o["klines"] = f.capture ? Json(Json::Object{{"opened", f.delta.opened},
+                                                {"closed", f.delta.closed},
+                                                {"sustainEnded", f.delta.sustainEnded}})
+                            : Json(nullptr);
+    o["redeployed"] = Json::Array{};
+    Json& batch = o["mergeBatch"];
+    if (!batch.is_array()) return;
+    for (auto& op : batch.array()) {
+      if (!op.is_object()) continue;
+      std::set<std::string> ids;
+      if (f.capture) {
+        const std::string machine = op.at("machineName").as_string();
+        if (op.at("sequenceIds").is_array())
+          for (const auto& sid : op.at("sequenceIds").array()) {
+            if (!sid.is_string()) continue;
+            auto it = f.delta.asserted.find({machine, sid.as_string()});
+            if (it != f.delta.asserted.end()) ids.insert(it->second);
+          }
+      }
+      Json::Array arr;
+      for (const auto& id : ids) arr.emplace_back(id);
+      op.object()["klines"] = std::move(arr);
+    }
   }
 
   void capture_klines(long step) {

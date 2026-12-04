@@ -1621,6 +1621,7 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
     op.region      = result.mapping.output;
     op.machineId   = result.id;
     op.machineName = machineIt != machines.end() ? machineIt->second.name : std::string();
+    op.outputMergeTransformation = transformation;
     op.values      = *merged;
     op.sequenceIds = firings.sequenceIds;
     op.provenance  = firings.provenance;
@@ -2996,9 +2997,12 @@ Json to_json(const SimulationStep& step, bool includeMachineResults, bool includ
       // The key the batch is ordered by, on the wire so a consumer can verify
       // the order it is told to rely on (SURFACE_SPEC.md, "Merge batch").
       {"machineName", op.machineName},
+      {"outputMergeTransformation", to_string(op.outputMergeTransformation)},
       {"sequenceIds", json::strings(op.sequenceIds)},
       {"values", json::numbers(op.values)},
-      {"provenance", provArr}
+      {"provenance", provArr},
+      // Filled by the server from the K-line tracker; [] with capture off.
+      {"klines", Json::Array{}}
     };
     if (op.governance) obj["governance"] = to_json(*op.governance);
     if (op.deprecation) {
