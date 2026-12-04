@@ -4066,9 +4066,11 @@ private:
     const char* v = std::getenv("PE_SANDBOX");
     return v && (std::string(v) == "1" || std::string(v) == "true");
   }
+  // LIFECYCLE_URL, else the address startUniverse.sh --assets writes beside
+  // the keys (lifecycle-starter.url), read at use: the stack starts after the PEs.
   static std::string lifecycle_url() {
     const char* v = std::getenv("LIFECYCLE_URL");
-    std::string url = v ? v : "";
+    std::string url = v && *v ? v : read_key("lifecycle-starter.url");
     while (!url.empty() && url.back() == '/') url.pop_back();
     return url;
   }
