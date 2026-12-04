@@ -125,6 +125,7 @@ public:
     }
     std::cerr << "Reality Engine machine discovery — jsonFiles=" << discovered << "\n";
 
+    load_notification_allocation(machinesDir);
     auto loadedMachines = load_machines_from_directory(machinesDir, loadOpts);
     for (const auto& m : loadedMachines) add_machine(m);
     std::cerr << "Reality Engine machine registry — loaded=" << loadedMachines.size() << "\n";
@@ -1261,6 +1262,11 @@ public:
         return http::error_response("a re-deployment keeps the machine's name", 422);
       if (!m.perceptualMapping) return http::error_response("a re-deployed machine needs a perceptualMapping", 400);
       const std::string digest = kline::sha256_hex(kline::jcs(m.declared));
+      {
+        // The same notification cell as the live machine: the name is unchanged.
+        std::shared_lock<std::shared_mutex> registryLock(registryMutex);
+        add_notification(m);
+      }
       std::lock_guard<std::mutex> lock(preparedMutex);
       auto& held = prepared[id];
       if (std::none_of(held.begin(), held.end(), [&](const auto& p) { return p.first == digest; }))
@@ -2357,7 +2363,74 @@ private:
     return doc;
   }
 
-  void add_machine(const Machine& m) {
+  // ── Each machine's notification edge and clearer, added at load (SURFACE_SPEC
+  // "Re-deployment"; owner, 2026-12-04; RealityEngine_CI#972) ──────────────
+  // The cell is the machine's in <machinesDir>/../domains/mutation-bus-
+  // allocation.json; one the allocation does not name takes the band's lowest
+  // free cell. Nothing is added to the declared form.
+  std::map<std::string, int> notificationCells;  // by machine name: the allocation, then runtime additions
+  std::set<int> notificationUsed;
+  int notificationBandOffset = -1;
+  int notificationBandLength = 0;
+
+  void load_notification_allocation(const std::string& machinesDir) {
+    namespace fs = std::filesystem;
+    const fs::path file = fs::path(machinesDir) / ".." / "domains" / "mutation-bus-allocation.json";
+    try {
+      std::ifstream in(file);
+      if (!in) return;
+      std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      Json alloc = json::parse(raw);
+      notificationBandOffset = static_cast<int>(alloc.at("band").at("offset").as_number(-1));
+      notificationBandLength = static_cast<int>(alloc.at("band").at("length").as_number(0));
+      if (alloc.at("cells").is_object())
+        for (const auto& [name, cell] : alloc.at("cells").object()) {
+          notificationCells[name] = static_cast<int>(cell.as_number());
+          notificationUsed.insert(static_cast<int>(cell.as_number()));
+        }
+      std::cerr << "Reality Engine notification cells — " << notificationCells.size() << " allocated in ["
+                << notificationBandOffset << ":" << notificationBandOffset + notificationBandLength - 1 << "]\n";
+    } catch (const std::exception& e) {
+      notificationBandOffset = -1;
+      std::cerr << "Reality Engine notification cells — allocation unreadable, none added: " << e.what() << "\n";
+    }
+  }
+
+  void add_notification(Machine& m) {
+    if (notificationBandOffset < 0 || m.cloneOf || !m.notificationBus.empty()) return;
+    int cell = -1;
+    if (auto it = notificationCells.find(m.name); it != notificationCells.end()) {
+      cell = it->second;
+    } else {
+      for (int c = notificationBandOffset; c < notificationBandOffset + notificationBandLength; ++c)
+        if (!notificationUsed.count(c)) { cell = c; break; }
+      if (cell < 0) return;  // the band is full
+      notificationCells[m.name] = cell;
+      notificationUsed.insert(cell);
+    }
+    const std::string busId = "mutation/" + m.name;
+    const RegionMapping region{cell, 1};
+    m.buses[busId] = {region, region};
+    m.notificationBus = busId;
+    const Json regionJson = Json::Object{{"offset", static_cast<double>(cell)}, {"length", 1.0}};
+    Json::Array ics = m.metadata.count("interconnections") && m.metadata.at("interconnections").is_array()
+                          ? m.metadata.at("interconnections").array() : Json::Array{};
+    ics.push_back(Json::Object{{"id", busId}, {"type", "mutation-bus"}, {"role", "notification"},
+                               {"busInputRegion", regionJson}, {"busOutputRegion", regionJson}, {"synthesized", true}});
+    m.metadata["interconnections"] = ics;
+    CriticalEventSequence clearer("R = a -> !a", "mutation-notify-clear");
+    clearer.bus = busId;
+    clearer.metadata["synthesized"] = true;
+    RealityEvent a(std::vector<VectorElement>{VectorElement{1.0, std::nullopt, 0.5}}, true, "mutation-notify-a");
+    a.matchAlgorithm = m.matchAlgorithm;
+    a.add_output_vector({"mutation-notify-not-a", Vector{0.0}, {}, now_ms(), {}});
+    clearer.add_vector(a);
+    m.add_sequence(clearer);
+  }
+
+  void add_machine(const Machine& declaredMachine) {
+    Machine m = declaredMachine;
+    add_notification(m);
     machines[m.id] = m;
     // The machine registry holds the machine as declared; the runtime holds the one
     // that runs. Where both exist only the runtime's may transition — without
