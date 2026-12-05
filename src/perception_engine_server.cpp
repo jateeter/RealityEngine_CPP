@@ -4167,7 +4167,9 @@ private:
     std::lock_guard<std::mutex> lock(starterMutex);
     // Off with nothing open: nothing to follow. Frames still open are followed
     // to their close even after the starter is switched off.
-    if (frameStarter == "off" && klineFrames.empty() && delegatedKlines.empty()) return;
+    // Queued steps may still open frames, so a step is skipped only when
+    // nothing is open and nothing is queued.
+    if (frameStarter == "off" && klineFrames.empty() && delegatedKlines.empty() && starterQueue.empty() && !starterBusy) return;
     // The role, the oracle and which opened K-lines are selected are taken now,
     // at the step: a K-line's frame is decided at its open, whenever the queue
     // reaches it.
