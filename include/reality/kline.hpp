@@ -235,6 +235,14 @@ public:
   // A machine removed at runtime: its open K-lines close `interrupted`
   // ("machine-removed") and its sustains end.
   void on_machine_removed(const std::string& machineName);
+  // A re-deployment swapped in at the boundary after the last committed step
+  // (SURFACE_SPEC "Re-deployment", #972): the open K-lines of the CHANGED
+  // sequences (changed or removed) close `interrupted` ("machine-redeployed")
+  // at that step and their sustains end. A REMOVED sequence's active events
+  // leave the active list; a changed one's stay, so an `entry` opens on them at
+  // the next step. Unchanged sequences' K-lines continue.
+  void on_machine_redeployed(const std::string& machineName, const std::set<std::string>& changed,
+                             const std::set<std::string>& removed);
 
   Json open_json() const;
   Json list(const std::optional<std::string>& outcome, const std::optional<std::string>& machine,
@@ -259,6 +267,17 @@ public:
 
   // Exposed for tests: the K-line ids open and sustaining now.
   std::vector<std::string> open_ids() const;
+
+  // The last captured step's K-line delta and what asserted at it, for the
+  // step response (SURFACE_SPEC "The step's K-line delta", "What each entry
+  // reports about its fold"; RealityEngine_CI#972). `step` is -1 until a step
+  // is captured.
+  struct StepDelta {
+    long step = -1;
+    Json::Array opened, closed, sustainEnded;
+    std::map<std::pair<std::string, std::string>, std::string> asserted;  // (machine, sequence) -> id
+  };
+  const StepDelta& last_delta() const { return delta_; }
 
 private:
   struct PathEntry {
@@ -345,6 +364,7 @@ private:
   std::string fingerprint_;
   long lastStep_ = -1;
   long long lastCommit_ = 0;
+  StepDelta delta_;
 
   std::vector<Open> open_;
   std::vector<Sustain> sustain_;

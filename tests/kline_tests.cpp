@@ -183,6 +183,47 @@ int main() {
     std::set<std::string> ids;
     for (const auto& x : recs) ids.insert(x.at("id").as_string());
     CHECK(ids.size() == recs.size(), "ids are unique");
+    // The last step's delta (#972): step 6 abandons the K-line opened at 5.
+    const auto& d = r.tracker.last_delta();
+    CHECK(d.step == 6 && d.opened.empty() && d.sustainEnded.empty(), "step 6 opens nothing and ends no sustain");
+    CHECK(d.closed.size() == 1 && a.is_object() && d.closed[0].at("id").as_string() == a.at("id").as_string() &&
+              d.closed[0].at("outcome").as_string() == "abandoned" && num(d.closed[0].at("close").at("step")) == 6 &&
+              d.closed[0].at("difference").is_object(),
+          "the delta's close is the stored abandoned record, with its difference");
+    CHECK(d.asserted.empty(), "nothing asserted at the abandoning step");
+  }
+
+  std::cout << "delta: opened, sustainEnded and what asserted (#972)\n";
+  {
+    Rig r;
+    r.add(machine("Linear", 0, 10, "lin",
+                  event("e0", {1, 0}, true, {"e1"}, false) + "," + event("e1", {0, 1}, false, {"e2"}, false) + "," +
+                      event("e2", {1, 1}, false, {}, true)));
+    r.step({{0, 1}});  // 0: e0 departs
+    {
+      const auto& d = r.tracker.last_delta();
+      CHECK(d.step == 0 && d.opened.size() == 1 && d.closed.empty(), "a departure is in the delta's opened");
+      if (d.opened.size() == 1) {
+        CHECK(d.opened[0].at("focal").at("machine").as_string() == "Linear" &&
+                  d.opened[0].at("focal").at("sequence").as_string() == "lin" &&
+                  num(d.opened[0].at("open").at("step")) == 0 &&
+                  d.opened[0].at("open").at("reason").as_string() == "departure" &&
+                  d.opened[0].at("chain").as_string() == d.opened[0].at("id").as_string() &&
+                  d.opened[0].at("continues").is_null() && d.opened[0].at("fedBy").array().empty(),
+              "opened carries focal, open, chain, continues and fedBy");
+      }
+    }
+    r.step({{1, 1}});          // 1: e1
+    r.step({{0, 1}, {1, 1}});  // 2: e2 completes
+    const auto& d2 = r.tracker.last_delta();
+    CHECK(d2.closed.size() == 1 && d2.closed[0].at("outcome").as_string() == "completed", "the completion closes");
+    CHECK(d2.asserted.count({"Linear", "lin"}) == 1 && d2.closed.size() == 1 &&
+              d2.asserted.at({"Linear", "lin"}) == d2.closed[0].at("id").as_string(),
+          "the completed K-line asserted the step's output");
+    r.step({{0, 1}, {1, 1}});  // 3: sustain
+    CHECK(r.tracker.last_delta().asserted.count({"Linear", "lin"}) == 1, "a sustaining K-line still asserts");
+    r.step({});                // 4: sustain ends
+    CHECK(r.tracker.last_delta().sustainEnded.size() == 1, "the sustain's end is in the delta");
   }
 
   std::cout << "one-event: opens and completes on one step; consecutive matches are sustain\n";

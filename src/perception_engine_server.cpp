@@ -1,6 +1,7 @@
 #include "reality/http.hpp"
 #include "reality/participant_clock.hpp"
 #include "reality/isre.hpp"
+#include "reality/kline.hpp"
 #include "reality/mqtt_bridge.hpp"
 #include "reality/reality.hpp"
 #include "reality/vector_aggregator.hpp"
@@ -489,10 +490,9 @@ public:
     }
     load_integration_registry();
     configure_ollama_from_environment();
-    // The catalog is a read-through cache of the RE's machine list, used by
-    // trigger dispatch to resolve a merge op's machine. Caching it changes no
-    // source membership, so it is refreshed unconditionally.
-    refresh_machine_catalog();
+    // No machine catalog is copied (option A, RealityEngine_CI#972): the
+    // merge entry carries its fold's transformation, and trigger dispatch
+    // fills a per-machine binding cache on demand (lookup_machine).
     // Declaration, on the other hand, is the corpus test integration
     // registering. It happens here only when the bootstrap flag says the
     // integration is configured; otherwise the runtime boots with zero
@@ -1062,13 +1062,50 @@ public:
       broadcast_state();
       return ok(Json::Object{{"success", true}, {"sensorId", req.pathParams.at("sensorId")}, {"timestamp", static_cast<double>(now_ms())}});
     });
+    // The machine's `mutation` Source (SURFACE_SPEC "Re-deployment",
+    // RealityEngine_CI#972). The body is the mutation, opaque to the PE: it is
+    // handed to the RE to prepare, and the Source announces it at the next step.
+    server.route("POST", "/api/machines/:id/mutation", [this](const http::Request& req) {
+      const std::string seg = path_segment(url_decoded(req.pathParams.at("id")));
+      // The RE names the machine (by id or name) and its notification cell,
+      // without side effects, before anything is prepared.
+      Json machine;
+      try {
+        machine = json::parse(http::get(realityEngineUrl + "/api/machines/" + seg + "/prepared"));
+      } catch (const std::exception& e) {
+        return http::error_response(e.what(), 502);
+      }
+      if (!machine.at("machine").is_string()) return http::error_response("Machine not found", 404);
+      const int cell = static_cast<int>(machine.at("notificationCell").as_number(-1));
+      if (cell < 0) return http::error_response("machine declares no notification cell", 409);
+      Json answer;
+      try {
+        answer = json::parse(http::post_json(realityEngineUrl + "/api/machines/" + seg + "/prepare", req.body));
+      } catch (const std::exception& e) {
+        return http::error_response(e.what(), 502);
+      }
+      const std::string digest = answer.at("digest").as_string();
+      if (digest.empty()) return http::json_response(json::stringify(answer), re_refusal_status(answer));
+      const std::string name = machine.at("machine").as_string();
+      std::string sourceId;
+      {
+        std::lock_guard<std::mutex> lock(mutationMutex);
+        MutationSource& src = mutationSources[name];
+        src.id = "mutation-" + kline::sha256_hex(name).substr(0, 16);
+        src.machineId = machine.at("id").as_string();
+        src.cell = cell;
+        src.queue.push_back(digest);
+        sourceId = src.id;
+      }
+      return http::json_response(json::stringify(Json::Object{{"success", true}, {"machine", name},
+                                                              {"digest", digest}, {"source", sourceId}}), 202);
+    });
     server.route("GET", "/api/machines", [this](const http::Request&) {
       try {
+        // A plain pass-through to the RE. It used to declare a test source per
+        // machine on the way through, and then to refresh the catalog copy;
+        // neither is this route's business (RealityEngine_CI#163, #972).
         std::string raw = http::get(realityEngineUrl + "/api/machines");
-        // Refresh the catalog cache only. This proxy used to declare a test
-        // source per machine on the way through, which is the same
-        // read-triggered declaration removed from GET /api/sources.
-        cache_machine_catalog(json::parse(raw));
         return http::json_response(raw);
       } catch (const std::exception& e) {
         return http::error_response(e.what(), 502);
@@ -1362,19 +1399,7 @@ private:
     }
   }
 
-  // Read-through refresh of the machine catalog. Caches values, never
-  // membership (RealityEngine_CI#163 point 5), so it is safe on a read or push
-  // path. Failures are silent: a stale catalog degrades trigger resolution,
-  // it does not break the request that happened to trigger the refresh.
-  void refresh_machine_catalog() {
-    try {
-      cache_machine_catalog(json::parse(http::get(realityEngineUrl + "/api/machines")));
-    } catch (...) {
-    }
-  }
-
   BootstrapSummary bootstrap_test_sources_from_machine_list(const Json& data) {
-    cache_machine_catalog(data);
     consolidate_stale_test_sources();
     BootstrapSummary summary;
     for (const auto& machine : data.at("machines").is_array() ? data.at("machines").array() : Json::Array{}) {
@@ -1919,12 +1944,14 @@ private:
 
   // Shape settled 3-of-3 in SURFACE_SPEC.md, "Dispatch surface shapes".
   Json trigger_status() const {
+    // The machineCatalog* keys keep their names and report the on-demand
+    // binding cache (SURFACE_SPEC "Trigger status", #972).
     long long catalogRefreshedAt = 0;
     size_t catalogSize = 0;
     {
-      std::lock_guard<std::mutex> lock(machineCatalogMutex);
-      catalogRefreshedAt = machineCatalogRefreshedAt;
-      catalogSize = machineCatalog.is_object() ? machineCatalog.object().size() : 0;
+      std::lock_guard<std::mutex> lock(bindingCacheMutex);
+      catalogRefreshedAt = bindingCacheFilledAt;
+      catalogSize = bindingCache.size();
     }
     std::lock_guard<std::mutex> lock(dispatchMutex);
     return Json::Object{
@@ -3361,13 +3388,10 @@ private:
 
   http::Response do_push(bool includeMachineResults = true, bool async = false,
                          const Json& only = Json()) {
-    // Catalog only. A push used to run the full corpus sync here, so every
-    // push could add sources and — before the definition-change guard added
-    // for #35 — rebuild the existing ones, zeroing their playback cursors. The
-    // guard stays where it is; this call site simply no longer touches
-    // membership. Trigger dispatch still needs a current machine catalog to
-    // resolve each merge op, so that half of the old fetch remains.
-    refresh_machine_catalog();
+    // Nothing is fetched before a push. It used to run the full corpus sync,
+    // then a fetch of the whole machine catalog for trigger dispatch: 71 % of a
+    // full-corpus push (RealityEngine_CPP#234). The merge entries now carry
+    // what the fold needs, and dispatch fills its cache on demand (#972).
     bool expected = false;
     if (!pushInFlight.compare_exchange_strong(expected, true)) {
       {
@@ -3524,7 +3548,13 @@ private:
       Json parsed = json::parse(raw);
       long long ts = now_ms();
       long long step = 0;
-      // Built outside stateMutex: it reads the machine catalog under its own lock.
+      // A re-deployment moves the corpus fingerprint; until the per-machine
+      // notice (#972, B2) the whole binding cache goes with it.
+      observe_corpus(parsed);
+      // Step k has committed: the mutation Sources inject here, during the
+      // fold, before ISRE(k+1) is presented (#972).
+      inject_mutations();
+      // Built outside stateMutex: a fallback lookup may call the RE.
       auto osreFold = osre_fold_cells(parsed);
       {
         std::lock_guard<std::mutex> lock(stateMutex);
@@ -3944,19 +3974,17 @@ private:
     std::map<int, std::pair<std::string, std::string>> byCell;  // cell -> (name, transformation)
     const Json& batch = step.at("mergeBatch");
     if (!batch.is_array()) return {};
-    std::lock_guard<std::mutex> lock(machineCatalogMutex);
     for (const auto& op : batch.array()) {
       const std::string machineId = op.at("machineId").as_string();
       const Json& region = op.at("region");
       if (machineId.empty() || !region.is_object()) continue;
       std::string name = op.at("machineName").as_string(machineId);
-      std::string transformation = "or";
-      if (machineCatalog.is_object()) {
-        auto it = machineCatalog.object().find(machineId);
-        if (it != machineCatalog.object().end()) {
-          name = it->second.at("name").as_string(name);
-          transformation = it->second.at("outputMergeTransformation").as_string("or");
-        }
+      // The entry carries the transformation its fold applied (SURFACE_SPEC
+      // 1.3.0). An RE that predates it is read through the binding cache.
+      std::string transformation = op.at("outputMergeTransformation").as_string("");
+      if (transformation.empty()) {
+        Json machine = lookup_machine(machineId);
+        transformation = machine.is_object() ? machine.at("outputMergeTransformation").as_string("or") : "or";
       }
       const int offset = static_cast<int>(region.at("offset").as_number(-1));
       const int length = static_cast<int>(region.at("length").as_number(0));
@@ -3970,28 +3998,151 @@ private:
     return cells;
   }
 
-  void cache_machine_catalog(const Json& data) {
-    Json::Object catalog;
-    for (const auto& m : data.at("machines").is_array() ? data.at("machines").array() : Json::Array{}) {
-      std::string id = m.at("id").as_string();
-      if (!id.empty()) catalog[id] = m;
+  // ── The mutation Source (SURFACE_SPEC "Re-deployment", #972) ──────────────
+  struct MutationSource {
+    std::string id;
+    std::string machineId;
+    int cell = -1;
+    std::vector<std::string> queue;  // prepared digests, in acceptance order
+    bool presenting = false;         // its 1.0 is in the ISRE being presented
+    long swapsRefused = 0;
+  };
+  std::mutex mutationMutex;
+  std::map<std::string, MutationSource> mutationSources;  // by machine name
+
+  // A refusal the RE answered, with the status its message names (the client
+  // returns bodies, not statuses).
+  static int re_refusal_status(const Json& answer) {
+    const std::string e = answer.at("error").as_string();
+    if (e == "Machine not found") return 404;
+    if (e.rfind("a clone", 0) == 0 || e.rfind("no prepared form", 0) == 0) return 409;
+    if (e.find("not disjoint") != std::string::npos || e.find("keeps the machine's name") != std::string::npos) return 422;
+    return 400;
+  }
+
+  static std::string url_decoded(const std::string& raw) {
+    std::string out;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i] == '%' && i + 2 < raw.size() && std::isxdigit(static_cast<unsigned char>(raw[i + 1])) &&
+          std::isxdigit(static_cast<unsigned char>(raw[i + 2]))) {
+        out += static_cast<char>(std::stoi(raw.substr(i + 1, 2), nullptr, 16));
+        i += 2;
+      } else {
+        out += raw[i];
+      }
     }
-    std::lock_guard<std::mutex> lock(machineCatalogMutex);
-    machineCatalog = std::move(catalog);
-    machineCatalogRefreshedAt = now_ms();
+    return out;
   }
 
-  // True until the first successful fetch. machineCatalogRefreshedAt starts at 0
-  // and only a successful load writes it, so 0 is an unambiguous never-loaded
-  // marker: distinct from "loaded, and this machine is not in it".
-  bool machine_catalog_cold() const {
-    std::lock_guard<std::mutex> lock(machineCatalogMutex);
-    return machineCatalogRefreshedAt == 0;
+  // Runs once per push, after the RE answered step k and before ISRE(k+1) is
+  // presented by the next push:
+  //  1. a Source that presented in the step just answered withdraws (write
+  //     once, never 0.0: the machine's clearer ends the notice);
+  //  2. each Source with prepared digests asks its RE to swap them in, in
+  //     acceptance order, drops its machine's binding cache entry, and
+  //     presents 1.0 on its notification cell in the next ISRE.
+  void inject_mutations() {
+    std::vector<std::pair<std::string, MutationSource>> work;
+    {
+      std::lock_guard<std::mutex> lock(mutationMutex);
+      for (auto& [name, src] : mutationSources) {
+        if (src.presenting) {
+          std::lock_guard<std::mutex> sl(stateMutex);
+          engine.remove_source(src.id);
+          src.presenting = false;
+        }
+        if (!src.queue.empty()) work.emplace_back(name, src);
+        src.queue.clear();
+      }
+    }
+    for (auto& [name, src] : work) {
+      bool swapped = false;
+      long refused = 0;
+      for (const auto& digest : src.queue) {
+        try {
+          Json answer = json::parse(http::post_json(realityEngineUrl + "/api/machines/" + path_segment(name) + "/swap",
+                                                    json::stringify(Json::Object{{"digest", digest}})));
+          if (answer.at("success").as_bool(false)) swapped = true;
+          else ++refused;
+        } catch (...) {
+          ++refused;
+        }
+      }
+      if (swapped) {
+        std::lock_guard<std::mutex> lock(bindingCacheMutex);
+        bindingCache.erase(src.machineId);
+      }
+      std::lock_guard<std::mutex> lock(mutationMutex);
+      MutationSource& live = mutationSources[name];
+      live.swapsRefused += refused;
+      if (!swapped) continue;
+      SourceConfig s;
+      s.kind = "sensor";
+      s.id = live.id;
+      s.name = "mutation: " + name;
+      s.region = RegionMapping{live.cell, 1};
+      s.sensorId = live.id;
+      s.lastValue = Vector{1.0};
+      s.lastUpdated = now_ms();
+      s.ttlMs = 86400000;
+      s.origin = "mutation";
+      s.active = true;
+      {
+        std::lock_guard<std::mutex> sl(stateMutex);
+        engine.remove_source(s.id);
+        engine.add_source(s);
+      }
+      live.presenting = true;
+    }
   }
 
-  Json machine_catalog_snapshot() const {
-    std::lock_guard<std::mutex> lock(machineCatalogMutex);
-    return machineCatalog;
+  // One URL path segment, percent-encoded (RFC 3986 unreserved kept).
+  static std::string path_segment(const std::string& raw) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : raw) {
+      if (std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') out += static_cast<char>(c);
+      else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+  }
+
+  // The binding cache (option A, RealityEngine_CI#972): one entry per machine
+  // that has needed one, filled by GET /api/machines/:id on the RE the first
+  // time, never the corpus. Returns null when the fill fails.
+  // ANSWERED, when given, says whether the RE answered (a 404 answers: the
+  // machine is not held, a no-binding drop) or could not be asked (a cold one).
+  Json lookup_machine(const std::string& machineId, bool* answered = nullptr) {
+    if (answered) *answered = false;
+    {
+      std::lock_guard<std::mutex> lock(bindingCacheMutex);
+      auto it = bindingCache.find(machineId);
+      if (it != bindingCache.end()) { if (answered) *answered = true; return it->second; }
+    }
+    try {
+      Json body = json::parse(http::get(realityEngineUrl + "/api/machines/" + path_segment(machineId)));
+      if (answered) *answered = body.at("machine").is_object() || body.at("error").is_string();
+      Json machine = body.at("machine");
+      if (!machine.is_object()) return nullptr;
+      std::lock_guard<std::mutex> lock(bindingCacheMutex);
+      bindingCache[machineId] = machine;
+      bindingCacheFilledAt = now_ms();
+      return machine;
+    } catch (...) {
+      return nullptr;
+    }
+  }
+
+  // Drops the whole cache when the step's corpus fingerprint moves: a runtime
+  // edit changes it, and an edited binding is never served stale.
+  void observe_corpus(const Json& step) {
+    const std::string fp = step.at("corpus").at("fingerprint").as_string("");
+    if (fp.empty()) return;
+    std::lock_guard<std::mutex> lock(bindingCacheMutex);
+    if (fp != bindingCacheFingerprint) {
+      bindingCache.clear();
+      bindingCacheFingerprint = fp;
+    }
   }
 
   Json::Array copy_string_array(const Json& value) const {
@@ -4133,7 +4284,6 @@ private:
     const Json& mergeBatch = step.at("mergeBatch");
     if (!mergeBatch.is_array()) return summary;
 
-    Json machines = machine_catalog_snapshot();
     for (const auto& op : mergeBatch.array()) {
       ++summary.mergeOps;
       if (!op.at("governance").is_object()) {
@@ -4141,15 +4291,16 @@ private:
         continue;
       }
       std::string machineId = op.at("machineId").as_string();
-      const Json& machine = machines.at(machineId);
+      // Only a governed entry needs its machine, filled on demand.
+      bool answered = false;
+      const Json machine = lookup_machine(machineId, &answered);
       if (!machine.is_object()) {
-        // A catalog that has never loaded knows no machine, so the drop says
-        // nothing about this one. It used to count as droppedNoDispatch ("this
-        // machine declares no binding"), the opposite of the truth. Reported
-        // apart, as LSP has since RealityEngine_LSP#63 (SURFACE_SPEC.md,
-        // Dispatch surface shapes).
-        if (machine_catalog_cold()) ++summary.droppedCatalogCold;
-        else ++summary.droppedNoDispatch;
+        // A fill that failed says nothing about the machine's binding:
+        // droppedCatalogCold (RealityEngine_LSP#63). The RE answering that it
+        // holds no such machine is a no-binding drop (SURFACE_SPEC "Trigger
+        // status").
+        if (answered) ++summary.droppedNoDispatch;
+        else ++summary.droppedCatalogCold;
         continue;
       }
       const Json& md = machine.at("metadata");
@@ -4236,9 +4387,10 @@ private:
   std::string localAIMachinesDirectory;
   PerceptionEngine engine;
   mutable std::mutex stateMutex;
-  mutable std::mutex machineCatalogMutex;
-  Json machineCatalog = Json::Object{};
-  long long machineCatalogRefreshedAt = 0;
+  mutable std::mutex bindingCacheMutex;
+  std::map<std::string, Json> bindingCache;
+  std::string bindingCacheFingerprint;
+  long long bindingCacheFilledAt = 0;
   mutable std::mutex integrationMutex;
   bool integrationRegistryLoaded = false;
   std::string integrationConfigPath;

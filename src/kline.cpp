@@ -738,6 +738,8 @@ void Tracker::on_step(const StepView& v) {
   const auto& running = *v.running;
   const long k = v.step;
   fingerprint_ = v.fingerprint;
+  delta_ = StepDelta{};
+  delta_.step = k;
 
   // Machines by corpus name, and their step results.
   std::map<std::string, const Machine*> byName;
@@ -1248,6 +1250,7 @@ void Tracker::on_step(const StepView& v) {
       lines.push_back(Json::Object{{"format", "re-kline-event/1"}, {"kline", t.sustainEndOf}, {"event", "sustain-end"},
                                    {"through", static_cast<double>(t.sustainThrough)},
                                    {"at", stamp(l, k, v.commit).json()}});
+      delta_.sustainEnded.emplace_back(t.sustainEndOf);
       continue;
     }
     Open& kl = refOpen(t);
@@ -1288,6 +1291,18 @@ void Tracker::on_step(const StepView& v) {
     } else if (kl.chain.empty()) {
       kl.chain = memberOf_.count(kl.id) ? memberOf_.at(kl.id) : kl.id;
     }
+    if (t.isNew) {
+      Json::Array fedBy;
+      for (const auto& f : kl.fedBy) fedBy.emplace_back(f);
+      delta_.opened.push_back(Json::Object{
+          {"id", kl.id},
+          {"focal", Json::Object{{"machine", kl.machine},
+                                 {"sequence", kl.kind == "flow" ? Json(nullptr) : Json(kl.sequence)}}},
+          {"open", Json::Object{{"step", static_cast<double>(kl.open.step)}, {"reason", kl.reason}}},
+          {"chain", kl.chain},
+          {"continues", kl.continues.empty() ? Json(nullptr) : Json(kl.continues)},
+          {"fedBy", fedBy}});
+    }
     for (int i = 0; i < t.milestones; ++i) tick_();
     // The pair of this step, projected onto the focal machine (shutdown record).
     {
@@ -1315,6 +1330,11 @@ void Tracker::on_step(const StepView& v) {
       if (t.subsumedBy.rfind("#new:", 0) == 0) t.subsumedBy = opened[std::stoul(t.subsumedBy.substr(5))].id;
       lines.push_back(build_record(kl, t.closeOutcome, nullptr, close, t.difference, t.subsumedBy,
                                    t.sustainThrough, true));
+      delta_.closed.push_back(Json::Object{
+          {"id", kl.id}, {"outcome", t.closeOutcome}, {"reason", nullptr},
+          {"close", Json::Object{{"step", static_cast<double>(k)}}},
+          {"difference", t.difference},
+          {"subsumedBy", t.subsumedBy.empty() ? Json(nullptr) : Json(t.subsumedBy)}});
       if (t.carry >= 0) {
         Carry& c = nextCarries[static_cast<size_t>(t.carry)];
         c.continues = kl.id;
@@ -1330,6 +1350,7 @@ void Tracker::on_step(const StepView& v) {
   }
   for (const auto& s : sustain_)
     if (s.through == k && !s.id.empty()) now.asserted[{s.machine, s.sequence}] = s.id;
+  delta_.asserted = now.asserted;
 
   // Keep what is still open.
   std::vector<Open> keep;
@@ -1662,6 +1683,44 @@ void Tracker::on_machine_removed(const std::string& machineName) {
   persist_step(lines);
 }
 
+void Tracker::on_machine_redeployed(const std::string& machineName, const std::set<std::string>& changed,
+                                    const std::set<std::string>& removed) {
+  begin_if_pending();
+  if (!controls_.capture || changed.empty()) return;
+  const auto hit = [&](const std::string& m, const std::string& s) { return m == machineName && changed.count(s) > 0; };
+  std::vector<Json> lines;
+  std::vector<Open> keep;
+  std::vector<Open> gone;
+  for (auto& kl : open_) (hit(kl.machine, kl.sequence) ? gone : keep).push_back(std::move(kl));
+  std::sort(gone.begin(), gone.end(), [](const Open& a, const Open& b) {
+    return std::tie(a.sequence, a.open.step) < std::tie(b.sequence, b.open.step);
+  });
+  for (const auto& kl : gone) {
+    const Stamp close = stamp(tick_(), lastStep_ < 0 ? 0 : lastStep_, lastCommit_);
+    closed_[kl.id] = {kl.machine, kl.sequence, kl.open.step, close.step};
+    lines.push_back(build_record(kl, "interrupted", "machine-redeployed", close, nullptr, "", close.step, true));
+  }
+  open_ = std::move(keep);
+  std::vector<Sustain> sk;
+  for (const auto& s : sustain_) {
+    if (!hit(s.machine, s.sequence)) { sk.push_back(s); continue; }
+    lines.push_back(Json::Object{{"format", "re-kline-event/1"}, {"kline", s.id}, {"event", "sustain-end"},
+                                 {"through", static_cast<double>(s.through)},
+                                 {"at", stamp(tick_(), lastStep_ < 0 ? 0 : lastStep_, lastCommit_).json()}});
+  }
+  sustain_ = std::move(sk);
+  carries_.erase(std::remove_if(carries_.begin(), carries_.end(),
+                                [&](const Carry& c) { return hit(c.machine, c.sequence); }),
+                 carries_.end());
+  drop_dead_chains();
+  if (auto it = current_.find(machineName); it != current_.end()) {
+    auto& list = it->second;
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [&](const ActiveEntry& e) { return removed.count(e.sequence) > 0; }),
+               list.end());
+  }
+  persist_step(lines);
+}
 
 Json Tracker::checkpoint_json() const {
   Json::Array open;
