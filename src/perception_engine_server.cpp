@@ -4065,6 +4065,10 @@ private:
   std::vector<std::pair<std::string, std::string>> frameSelect;  // (machine, sequence or "" for any)
   std::set<std::string> delegatedKlines;                          // a delegate's selected K-lines, open
   std::map<std::string, std::string> klineFrames;    // kline id -> frame id (this PE's)
+  // frame id -> the key that opened it: a frame is followed to its close with
+  // it, whatever the role or the selection does after (owner, 2026-12-04).
+  std::map<std::string, std::string> frameKeys;
+  bool starterBusy = false;                          // a step is in progress
   std::map<std::string, std::string> keyFrames;      // shared key -> frame id (an oracle's)
   std::map<std::string, std::string> machineIds;     // machine name -> id, from the RE
   std::vector<Json> pendingRequests;                 // delegate requests for keys not opened yet
@@ -4161,9 +4165,22 @@ private:
 
   void enqueue_starter_step(const Json& step) {
     std::lock_guard<std::mutex> lock(starterMutex);
-    if (frameStarter == "off") return;
+    // Off with nothing open: nothing to follow. Frames still open are followed
+    // to their close even after the starter is switched off.
+    if (frameStarter == "off" && klineFrames.empty() && delegatedKlines.empty()) return;
+    // The role, the oracle and which opened K-lines are selected are taken now,
+    // at the step: a K-line's frame is decided at its open, whenever the queue
+    // reaches it.
+    Json::Array chosen;
+    if (frameStarter != "off" && step.at("klines").is_object())
+      for (const auto& o : step.at("klines").at("opened").array()) {
+        const std::string m = o.at("focal").at("machine").as_string(""), q = o.at("focal").at("sequence").as_string("");
+        for (const auto& [sm, sq] : frameSelect)
+          if (sm == m && (sq.empty() || sq == q)) { chosen.push_back(o.at("id")); break; }
+      }
     Json facts = Json::Object{{"stepNumber", step.at("stepNumber")}, {"corpus", step.at("corpus")},
-                              {"klines", step.at("klines")}, {"mergeBatch", step.at("mergeBatch")}};
+                              {"klines", step.at("klines")}, {"mergeBatch", step.at("mergeBatch")},
+                              {"role", frameStarter}, {"oracle", frameOracle}, {"selected", chosen}};
     starterQueue.push_back(std::move(facts));
     starterWake.notify_one();
   }
@@ -4177,12 +4194,15 @@ private:
         if (starterStop) return;
         step = std::move(starterQueue.front());
         starterQueue.pop_front();
+        starterBusy = true;
       }
       try { starter_step(step); } catch (const std::exception& e) {
         std::lock_guard<std::mutex> lock(starterMutex);
         ++starterErrors;
         std::cerr << "frame starter: " << e.what() << "\n";
       }
+      std::lock_guard<std::mutex> lock(starterMutex);
+      starterBusy = false;
     }
   }
 
@@ -4212,25 +4232,23 @@ private:
   }
 
   void starter_step(const Json& step) {
-    std::string role, oracleId;
-    {
-      std::lock_guard<std::mutex> lock(starterMutex);
-      role = frameStarter;
-      oracleId = frameOracle;
-    }
-    if (role == "off" || !step.at("klines").is_object()) return;
+    const std::string role = step.at("role").as_string("off"), oracleId = step.at("oracle").as_string("");
+    std::set<std::string> chosen;
+    for (const auto& id : step.at("selected").is_array() ? step.at("selected").array() : Json::Array{}) chosen.insert(id.as_string());
+    if (!step.at("klines").is_object()) return;
     const std::string instance = instance_uuid_of_re();
     const std::string fingerprint = step.at("corpus").at("fingerprint").as_string();
     const std::string key = role == "oracle" ? read_key("lifecycle-starter-shared.token")
                           : role == "self" ? read_key("lifecycle-starter-" + instance + ".token") : std::string();
     const long stepNumber = static_cast<long>(step.at("stepNumber").as_number());
     for (const auto& o : step.at("klines").at("opened").array()) {
+      if (role == "off") break;  // no new frame; open ones are still followed below
       const std::string machine = o.at("focal").at("machine").as_string();
       const std::string sequence = o.at("focal").at("sequence").as_string("");
       const std::string reason = o.at("open").at("reason").as_string("departure");
       const long openStep = static_cast<long>(o.at("open").at("step").as_number());
       const std::string fk = frame_key(fingerprint, machine, sequence, openStep, reason);
-      if (!selected(machine, sequence)) continue;  // not framed unless selected (frameSelect)
+      if (!chosen.count(o.at("id").as_string())) continue;  // not framed unless selected at its open (frameSelect)
       Json kline = Json::Object{{"id", o.at("id")}, {"instance", instance},
                                 {"focal", Json::Object{{"machine", machine}, {"machineId", machine_id_of(machine)}, {"sequence", sequence}}},
                                 {"open", o.at("open")}, {"chain", o.at("chain")}, {"continues", o.at("continues")}, {"fedBy", o.at("fedBy")}};
@@ -4243,6 +4261,7 @@ private:
       if (!f.at("frameId").is_string()) { std::lock_guard<std::mutex> lock(starterMutex); ++starterErrors; continue; }
       std::lock_guard<std::mutex> lock(starterMutex);
       klineFrames[o.at("id").as_string()] = f.at("frameId").as_string();
+      frameKeys[f.at("frameId").as_string()] = key;
       if (role == "oracle") keyFrames[fk] = f.at("frameId").as_string();
       ++framesStarted;
       lastStarts.push_back(Json::Object{{"kline", o.at("id")}, {"key", fk}, {"frameId", f.at("frameId")}, {"step", static_cast<double>(stepNumber)}});
@@ -4253,45 +4272,58 @@ private:
     for (const auto& op : step.at("mergeBatch").array()) {
       if (!op.at("governance").is_object()) continue;
       for (const auto& kid : op.at("klines").is_array() ? op.at("klines").array() : Json::Array{}) {
-        if (role == "delegate") {
-          bool mine;
-          { std::lock_guard<std::mutex> lock(starterMutex); mine = delegatedKlines.count(kid.as_string()) > 0; }
-          if (mine) delegate("firing", "", Json::Object{{"id", kid}}, stepNumber, oracleId);
+        bool delegated;
+        { std::lock_guard<std::mutex> lock(starterMutex); delegated = delegatedKlines.count(kid.as_string()) > 0; }
+        if (delegated) {
+          if (role == "delegate") delegate("firing", "", Json::Object{{"id", kid}}, stepNumber, oracleId);
           continue;
         }
-        std::string fid;
+        std::string fid, fkey;
         {
           std::lock_guard<std::mutex> lock(starterMutex);
           auto it = klineFrames.find(kid.as_string());
           if (it == klineFrames.end()) continue;
           fid = it->second;
+          fkey = frameKeys[fid];
         }
-        Json fired = lifecycle("POST", "/klines/frames/" + fid + "/firings", Json::Object{{"step", static_cast<double>(stepNumber)}, {"op", op}}, key);
-        if (!fired.at("revision").is_string()) continue;
+        Json fired = lifecycle("POST", "/klines/frames/" + fid + "/firings", Json::Object{{"step", static_cast<double>(stepNumber)}, {"op", op}}, fkey);
+        if (!fired.at("revision").is_string()) {
+          std::cerr << "frame starter: firing " << fid << " refused: " << json::stringify(fired).substr(0, 300) << "\n";
+          std::lock_guard<std::mutex> lock(starterMutex);
+          ++starterErrors;
+          continue;
+        }
         // k0 is resumed once, at the frame's first firing; later firings are recorded only.
         if (fired.at("frame").at("firings").as_number() != 1) continue;
-        Json resumed = lifecycle("POST", "/frames/" + fid + "/continuations/k0/resume", Json::Object{{"generation", 1.0}}, key);
-        if (resumed.at("outcome").is_string()) { std::lock_guard<std::mutex> lock(starterMutex); ++firingsResumed; }
+        Json resumed = lifecycle("POST", "/frames/" + fid + "/continuations/k0/resume", Json::Object{{"generation", 1.0}}, fkey);
+        if (!resumed.at("outcome").is_string())
+          std::cerr << "frame starter: resume " << fid << " refused: " << json::stringify(resumed).substr(0, 300) << "\n";
+        std::lock_guard<std::mutex> lock(starterMutex);
+        if (resumed.at("outcome").is_string()) ++firingsResumed; else ++starterErrors;
       }
     }
     for (const auto& c : step.at("klines").at("closed").array()) {
-      if (role == "delegate") {
+      {
         std::lock_guard<std::mutex> lock(starterMutex);
-        delegatedKlines.erase(c.at("id").as_string());
-        continue;
+        if (delegatedKlines.erase(c.at("id").as_string()) > 0) continue;
       }
-      std::string fid;
+      std::string fid, fkey;
       {
         std::lock_guard<std::mutex> lock(starterMutex);
         auto it = klineFrames.find(c.at("id").as_string());
         if (it == klineFrames.end()) continue;
         fid = it->second;
         klineFrames.erase(it);
+        fkey = frameKeys[fid];
+        frameKeys.erase(fid);
       }
       Json body = Json::Object{{"outcome", c.at("outcome")}, {"reason", c.at("reason")}, {"step", c.at("close").at("step")},
                                {"difference", c.at("difference")}, {"subsumedBy", c.at("subsumedBy")}};
-      Json closed = lifecycle("POST", "/klines/frames/" + fid + "/close", body, key);
-      if (closed.at("outcome").is_string()) { std::lock_guard<std::mutex> lock(starterMutex); ++framesClosed; }
+      Json closed = lifecycle("POST", "/klines/frames/" + fid + "/close", body, fkey);
+      if (!closed.at("outcome").is_string())
+        std::cerr << "frame starter: close " << fid << " refused: " << json::stringify(closed).substr(0, 300) << "\n";
+      std::lock_guard<std::mutex> lock(starterMutex);
+      if (closed.at("outcome").is_string()) ++framesClosed; else ++starterErrors;
     }
   }
 
@@ -4374,6 +4406,8 @@ private:
                         {"closed", static_cast<double>(framesClosed)}, {"concurrences", static_cast<double>(concurrences)},
                         {"divergences", static_cast<double>(divergences)}, {"undelivered", static_cast<double>(undelivered)},
                         {"pending", static_cast<double>(pendingRequests.size())}, {"errors", static_cast<double>(starterErrors)},
+                        {"queued", static_cast<double>(starterQueue.size() + (starterBusy ? 1 : 0))},
+                        {"open", static_cast<double>(klineFrames.size())},
                         {"last", last}};
   }
 
