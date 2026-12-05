@@ -492,6 +492,13 @@ public:
     configure_ollama_from_environment();
     // The frame starter's role at boot (PE_FRAME_STARTER, PE_FRAME_ORACLE); off
     // unless configured (SURFACE_SPEC "Frame starter", #972).
+    if (const char* sel = std::getenv("PE_FRAME_SELECT"); sel && *sel) {
+      try {
+        auto parsed = parse_frame_select(json::parse(sel));
+        if (parsed) frameSelect = std::move(*parsed);
+        else std::cerr << "frame starter: PE_FRAME_SELECT refused: an array of {machine, sequence?} is required\n";
+      } catch (...) { std::cerr << "frame starter: PE_FRAME_SELECT is not JSON\n"; }
+    }
     if (const char* role = std::getenv("PE_FRAME_STARTER"); role && *role) {
       const char* oracle = std::getenv("PE_FRAME_ORACLE");
       if (auto refused = set_frame_starter(Json(std::string(role)), oracle && *oracle ? Json(std::string(oracle)) : Json(nullptr)))
@@ -903,6 +910,12 @@ public:
         return http::error_response("isreStoreMaxBytes requires a whole number in [0, 9007199254740991]", 400);
       // The frame starter (SURFACE_SPEC "Frame starter", #972): validated and
       // applied before anything else changes.
+      if (!body.at("frameSelect").is_null()) {
+        auto parsed = parse_frame_select(body.at("frameSelect"));
+        if (!parsed) return http::error_response("frameSelect requires an array of {machine, sequence?}", 400);
+        std::lock_guard<std::mutex> lock(starterMutex);
+        frameSelect = std::move(*parsed);
+      }
       if (!body.at("frameStarter").is_null() || !body.at("frameOracle").is_null()) {
         auto refused = set_frame_starter(body.at("frameStarter"), body.at("frameOracle"));
         if (refused) return http::error_response(refused->second, refused->first);
@@ -934,6 +947,7 @@ public:
         std::lock_guard<std::mutex> lock(starterMutex);
         answer["frameStarter"] = frameStarter;
         answer["frameOracle"] = frameOracle.empty() ? Json(nullptr) : Json(frameOracle);
+        answer["frameSelect"] = frame_select_json();
       }
       return ok(answer);
     });
@@ -4043,6 +4057,13 @@ private:
   bool starterRunning = false;
   bool starterStop = false;
   std::string frameStarter = "off", frameOracle;
+  // Which K-lines are framed (owner, 2026-12-04): none by default. A K-line is
+  // framed when, at its open, its focal machine (and sequence, when one is
+  // named) is selected; it keeps its frame to its close whatever the selection
+  // does after. Set at runtime (PATCH /api/config frameSelect) or at boot
+  // (PE_FRAME_SELECT, the same JSON).
+  std::vector<std::pair<std::string, std::string>> frameSelect;  // (machine, sequence or "" for any)
+  std::set<std::string> delegatedKlines;                          // a delegate's selected K-lines, open
   std::map<std::string, std::string> klineFrames;    // kline id -> frame id (this PE's)
   std::map<std::string, std::string> keyFrames;      // shared key -> frame id (an oracle's)
   std::map<std::string, std::string> machineIds;     // machine name -> id, from the RE
@@ -4112,6 +4133,30 @@ private:
       reInstance = clock.at("instance").as_string();
     } catch (...) {}
     return reInstance;
+  }
+
+  // A frameSelect value: an array of {machine, sequence?}; nothing when malformed.
+  static std::optional<std::vector<std::pair<std::string, std::string>>> parse_frame_select(const Json& v) {
+    if (!v.is_array()) return std::nullopt;
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto& e : v.array()) {
+      if (!e.is_object() || !e.at("machine").is_string() || e.at("machine").as_string().empty()) return std::nullopt;
+      if (!e.at("sequence").is_null() && !e.at("sequence").is_string()) return std::nullopt;
+      out.emplace_back(e.at("machine").as_string(), e.at("sequence").is_string() ? e.at("sequence").as_string() : "");
+    }
+    return out;
+  }
+  Json frame_select_json() {  // under starterMutex
+    Json::Array a;
+    for (const auto& [m, q] : frameSelect)
+      a.push_back(q.empty() ? Json(Json::Object{{"machine", m}}) : Json(Json::Object{{"machine", m}, {"sequence", q}}));
+    return a;
+  }
+  bool selected(const std::string& machine, const std::string& sequence) {
+    std::lock_guard<std::mutex> lock(starterMutex);
+    for (const auto& [m, q] : frameSelect)
+      if (m == machine && (q.empty() || q == sequence)) return true;
+    return false;
   }
 
   void enqueue_starter_step(const Json& step) {
@@ -4185,10 +4230,15 @@ private:
       const std::string reason = o.at("open").at("reason").as_string("departure");
       const long openStep = static_cast<long>(o.at("open").at("step").as_number());
       const std::string fk = frame_key(fingerprint, machine, sequence, openStep, reason);
+      if (!selected(machine, sequence)) continue;  // not framed unless selected (frameSelect)
       Json kline = Json::Object{{"id", o.at("id")}, {"instance", instance},
                                 {"focal", Json::Object{{"machine", machine}, {"machineId", machine_id_of(machine)}, {"sequence", sequence}}},
                                 {"open", o.at("open")}, {"chain", o.at("chain")}, {"continues", o.at("continues")}, {"fedBy", o.at("fedBy")}};
-      if (role == "delegate") { delegate("opened", fk, kline, stepNumber, oracleId); continue; }
+      if (role == "delegate") {
+        { std::lock_guard<std::mutex> lock(starterMutex); delegatedKlines.insert(o.at("id").as_string()); }
+        delegate("opened", fk, kline, stepNumber, oracleId);
+        continue;
+      }
       Json f = lifecycle("POST", "/klines/frames", Json::Object{{"key", fk}, {"kline", kline}, {"corpus", step.at("corpus")}}, key);
       if (!f.at("frameId").is_string()) { std::lock_guard<std::mutex> lock(starterMutex); ++starterErrors; continue; }
       std::lock_guard<std::mutex> lock(starterMutex);
@@ -4203,7 +4253,12 @@ private:
     for (const auto& op : step.at("mergeBatch").array()) {
       if (!op.at("governance").is_object()) continue;
       for (const auto& kid : op.at("klines").is_array() ? op.at("klines").array() : Json::Array{}) {
-        if (role == "delegate") { delegate("firing", "", Json::Object{{"id", kid}}, stepNumber, oracleId); continue; }
+        if (role == "delegate") {
+          bool mine;
+          { std::lock_guard<std::mutex> lock(starterMutex); mine = delegatedKlines.count(kid.as_string()) > 0; }
+          if (mine) delegate("firing", "", Json::Object{{"id", kid}}, stepNumber, oracleId);
+          continue;
+        }
         std::string fid;
         {
           std::lock_guard<std::mutex> lock(starterMutex);
@@ -4220,7 +4275,11 @@ private:
       }
     }
     for (const auto& c : step.at("klines").at("closed").array()) {
-      if (role == "delegate") continue;
+      if (role == "delegate") {
+        std::lock_guard<std::mutex> lock(starterMutex);
+        delegatedKlines.erase(c.at("id").as_string());
+        continue;
+      }
       std::string fid;
       {
         std::lock_guard<std::mutex> lock(starterMutex);
@@ -4249,6 +4308,7 @@ private:
       if (oracleUrl.empty()) throw std::runtime_error("oracle " + oracleId + " is not in the instance registry");
       http::post_json(oracleUrl + "/api/frames/requests",
                       json::stringify(Json::Object{{"key", fk}, {"kline", kline.at("id")}, {"instance", instance_uuid_of_re()},
+                                                   {"machine", kline.at("focal").at("machine")}, {"sequence", kline.at("focal").at("sequence")},
                                                    {"step", static_cast<double>(stepNumber)}, {"event", event}}));
     } catch (...) {
       // Fail closed: recorded as undelivered, and nothing is started.
@@ -4260,6 +4320,11 @@ private:
   // POST /api/frames/requests, on an oracle.
   std::pair<int, Json> frame_request(const Json& body) {
     std::string fid;
+    // A K-line outside this oracle's own selection is untracked here: answered
+    // at once, never held as pending.
+    if (body.at("event").as_string() == "opened" && body.at("machine").is_string() &&
+        !selected(body.at("machine").as_string(), body.at("sequence").as_string("")))
+      return {200, Json::Object{{"success", true}, {"frame", nullptr}, {"verdict", "untracked"}}};
     {
       std::lock_guard<std::mutex> lock(starterMutex);
       if (frameStarter != "oracle") return {409, Json::Object{{"error", "this PE is not an oracle"}}};
@@ -4304,6 +4369,7 @@ private:
     std::lock_guard<std::mutex> lock(starterMutex);
     Json::Array last(lastStarts.begin(), lastStarts.end());
     return Json::Object{{"role", frameStarter}, {"oracle", frameOracle.empty() ? Json(nullptr) : Json(frameOracle)},
+                        {"select", frame_select_json()},
                         {"started", static_cast<double>(framesStarted)}, {"resumed", static_cast<double>(firingsResumed)},
                         {"closed", static_cast<double>(framesClosed)}, {"concurrences", static_cast<double>(concurrences)},
                         {"divergences", static_cast<double>(divergences)}, {"undelivered", static_cast<double>(undelivered)},
