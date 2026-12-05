@@ -38,6 +38,7 @@ tags:
 - name: Machines
 - name: Perception
 - name: Perceptual Simulation
+- name: 'Re-deployment *(owner, 2026-12-03; #972)*'
 - name: Runtime Introspection
 - name: Sampler
 - name: Sequences
@@ -1700,6 +1701,77 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
       operationId: get_api_engine_clones
+  /api/machines/{id}/prepare:
+    post:
+      tags:
+      - 'Re-deployment *(owner, 2026-12-03; #972)*'
+      summary: Prepare a machine mutation off the step path, held under its digest
+      parameters:
+      - *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      operationId: post_api_machines_id_prepare
+  /api/machines/{id}/swap:
+    post:
+      tags:
+      - 'Re-deployment *(owner, 2026-12-03; #972)*'
+      summary: Synchronize and atomically swap in a prepared machine form between steps
+      parameters:
+      - *id002
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      operationId: post_api_machines_id_swap
+  /api/machines/{id}/prepared:
+    get:
+      tags:
+      - 'Re-deployment *(owner, 2026-12-03; #972)*'
+      summary: List prepared mutation digests held for a machine
+      parameters:
+      - *id002
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Object'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      operationId: get_api_machines_id_prepared
   /api/machine-graph:
     get:
       tags:
