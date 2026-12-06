@@ -28,6 +28,7 @@ servers:
 tags:
 - name: Configuration & Reset
 - name: Dispatch & Triggers
+- name: Frame starter
 - name: ISRE Composition
 - name: Info & Health
 - name: Integrations
@@ -421,6 +422,32 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
       operationId: get_api_machines
+  /api/machines/{id}/mutation:
+    post:
+      tags:
+      - Machines Proxy
+      summary: Stage a machine mutation on the RE and announce it via the machine's mutation Source
+      parameters:
+      - *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      operationId: post_api_machines_id_mutation
   /api/integrations/status:
     get:
       tags:
@@ -830,6 +857,43 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
       operationId: get_api_triggers_status
+  /api/frames/requests:
+    post:
+      tags:
+      - Frame starter
+      summary: Handle a delegate's K-line frame request on an oracle PE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
+        '500':
+          $ref: '#/components/responses/InternalError'
+      operationId: post_api_frames_requests
+  /api/frames/started:
+    get:
+      tags:
+      - Frame starter
+      summary: Read frame starter role, selection, counters and recent starts
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Object'
+        '500':
+          $ref: '#/components/responses/InternalError'
+      operationId: get_api_frames_started
   /api/mqtt/status:
     get:
       tags:
