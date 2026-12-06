@@ -3587,8 +3587,8 @@ private:
       Json parsed = json::parse(raw);
       long long ts = now_ms();
       long long step = 0;
-      // A re-deployment moves the corpus fingerprint; until the per-machine
-      // notice (#972, B2) the whole binding cache goes with it.
+      // A re-deployment reports the redeployed machines in step["redeployed"];
+      // keep the rest of the binding cache intact across resets and new loads.
       observe_corpus(parsed);
       // Step k has committed: the mutation Sources inject here, during the
       // fold, before ISRE(k+1) is presented (#972).
@@ -4548,15 +4548,25 @@ private:
     }
   }
 
-  // Drops the whole cache when the step's corpus fingerprint moves: a runtime
-  // edit changes it, and an edited binding is never served stale.
+  // Keep the binding cache until invalidated per machine (mutation swap or
+  // step.redeployed notice from the RE).
   void observe_corpus(const Json& step) {
-    const std::string fp = step.at("corpus").at("fingerprint").as_string("");
-    if (fp.empty()) return;
+    const Json& redeployed = step.at("redeployed");
+    if (!redeployed.is_array() || redeployed.array().empty()) return;
+    std::set<std::string> names;
+    for (const auto& entry : redeployed.array()) {
+      const std::string name = entry.at("machine").as_string("");
+      if (!name.empty()) names.insert(name);
+    }
+    if (names.empty()) return;
     std::lock_guard<std::mutex> lock(bindingCacheMutex);
-    if (fp != bindingCacheFingerprint) {
-      bindingCache.clear();
-      bindingCacheFingerprint = fp;
+    for (auto it = bindingCache.begin(); it != bindingCache.end(); ) {
+      const std::string cachedName = it->second.at("name").as_string("");
+      if (names.count(it->first) || (!cachedName.empty() && names.count(cachedName))) {
+        it = bindingCache.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
 
@@ -4804,7 +4814,6 @@ private:
   mutable std::mutex stateMutex;
   mutable std::mutex bindingCacheMutex;
   std::map<std::string, Json> bindingCache;
-  std::string bindingCacheFingerprint;
   long long bindingCacheFilledAt = 0;
   mutable std::mutex integrationMutex;
   bool integrationRegistryLoaded = false;
