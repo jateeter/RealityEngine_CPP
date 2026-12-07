@@ -1,3 +1,4 @@
+#include "reality/a2a_framework.hpp"
 #include "reality/http.hpp"
 #include "reality/participant_clock.hpp"
 #include "reality/isre.hpp"
@@ -460,10 +461,11 @@ std::string test_source_id(const std::string& machineId) {
 
 class PerceptionService {
 public:
-  PerceptionService(std::string realityUrl, std::string localAIUrl, std::string localAIMachinesDir, int vectorDimension, bool bootstrapLocalAI)
+  PerceptionService(std::string realityUrl, std::string localAIUrl, std::string localAIMachinesDir, int vectorDimension, bool bootstrapLocalAI, int listenPort = 5300)
       : realityEngineUrl(std::move(realityUrl)),
         localAIBaseUrl(std::move(localAIUrl)),
         localAIMachinesDirectory(std::move(localAIMachinesDir)),
+        listenPort_(listenPort),
         engine(vectorDimension) {
     // The boot below reads the RE (machine catalog, source bootstrap) and
     // localAI: those are sends from the PE's clock too (RealityEngine_CI#600).
@@ -695,6 +697,37 @@ public:
     });
     server.route("GET", "/api/integrations/status", [this](const http::Request&) {
       return ok(integration_status());
+    });
+    server.route("GET", "/.well-known/agent-card.json", [this](const http::Request& req) {
+      std::string host;
+      for (const auto& [k, v] : req.headers) {
+        std::string lk = k;
+        std::transform(lk.begin(), lk.end(), lk.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lk == "host") { host = v; break; }
+      }
+      const std::string baseUrl = host.empty() ? std::string{} : ("https://" + host);
+      return ok(a2aService.agent_card(baseUrl));
+    });
+    server.route("POST", "/a2a", [this](const http::Request& req) {
+      auto cb = [this](const std::string& dispatchId, const std::string& st) {
+        (void)update_dispatch_record(dispatchId, Json::Object{{"status", st}});
+      };
+      auto [status, body] = a2aService.handle_rpc(req.headers, parse_body(req), cb);
+      return http::json_response(json::stringify(body), status);
+    });
+    server.route("GET", "/api/integrations/a2a/status", [this](const http::Request&) {
+      return ok(a2aService.status_json());
+    });
+    server.route("GET", "/api/integrations/a2a/asks", [this](const http::Request& req) {
+      auto q = req.queryParams.find("status");
+      return ok(a2aService.list_asks(q != req.queryParams.end() ? q->second : ""));
+    });
+    server.route("POST", "/api/integrations/a2a/asks/:id", [this](const http::Request& req) {
+      auto cb = [this](const std::string& dispatchId, const std::string& st) {
+        (void)update_dispatch_record(dispatchId, Json::Object{{"status", st}});
+      };
+      auto [status, body] = a2aService.resolve_ask(req.pathParams.at("id"), parse_body(req), cb);
+      return http::json_response(json::stringify(body), status);
     });
     server.route("POST", "/api/integrations/completions", [this](const http::Request& req) {
       return ingest_completion(parse_body(req));
@@ -4810,6 +4843,7 @@ private:
   std::string realityEngineUrl;
   std::string localAIBaseUrl;
   std::string localAIMachinesDirectory;
+  int listenPort_ = 5300;
   PerceptionEngine engine;
   mutable std::mutex stateMutex;
   mutable std::mutex bindingCacheMutex;
@@ -4931,6 +4965,8 @@ private:
   // The PE half of K-lines (RealityEngine_CI#603): one composition record per
   // completed push, in <INSTANCE_ISRE_DIR>/<pe_uuid>/ (stateMutex).
   std::unique_ptr<isre::Recorder> isreRecorder = make_isre_recorder();
+  // K2 / K7 / K8 A2A Framework service (RealityEngine_CI re-a2a-v0.1, #243, #224).
+  a2a::A2AService a2aService{participantClock.instance(), listenPort_};
 
   std::unique_ptr<isre::Recorder> make_isre_recorder() {
     namespace fs = std::filesystem;
@@ -4984,7 +5020,7 @@ int main(int argc, char** argv) {
   const char* machinesEnv = std::getenv("MACHINES_DIR");
   ArbitrationRegistry::instance().load(machinesEnv && *machinesEnv ? machinesEnv : "../RealityEngine_Machines/machines");
   http::Server server;
-  PerceptionService service(realityUrl, localAIUrl, localAIMachinesDir, vectorDimension, bootstrapLocalAI);
+  PerceptionService service(realityUrl, localAIUrl, localAIMachinesDir, vectorDimension, bootstrapLocalAI, port);
   service.mount(server);
   server.listen(port);
   return 0;

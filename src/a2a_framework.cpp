@@ -1,0 +1,1189 @@
+#include "reality/a2a_framework.hpp"
+#include "reality/kline.hpp"
+
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+
+namespace reality::a2a {
+namespace {
+
+long long unix_now_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+const std::set<std::string>& forbidden_field_prefixes() {
+  static const std::set<std::string> s{
+    "triggerConfig", "severity", "paging", "runbook", "sla", "slaSeconds"
+  };
+  return s;
+}
+
+const std::set<std::string>& valid_ops() {
+  static const std::set<std::string> s{
+    "eq", "ne", "in", "notIn", "prefix", "exists", "absent"
+  };
+  return s;
+}
+
+const std::map<std::string, std::set<std::string>>& hook_allowed_dispositions() {
+  static const std::map<std::string, std::set<std::string>> m{
+    {"steps/sessionStart", {"allow", "deny"}},
+    {"steps/agentTrigger", {"allow", "deny", "ask", "defer"}},
+    {"steps/userMessage", {"allow", "deny", "modify", "ask"}},
+    {"steps/turnStart", {"allow", "deny", "ask", "defer"}},
+    {"steps/toolCallRequest", {"allow", "deny", "modify", "ask", "defer"}},
+    {"steps/toolCallResult", {"allow", "deny"}},
+    {"steps/agentResponse", {"allow", "deny"}},
+    {"steps/memoryStore", {"allow", "deny"}},
+    {"steps/turnEnd", {"allow"}},
+    {"steps/sessionEnd", {"allow"}},
+  };
+  return m;
+}
+
+const std::set<std::string>& immutable_modify_prefixes() {
+  static const std::set<std::string> s{
+    "values", "sourceMappingId", "region", "ttl", "ttlMs", "target", "extension"
+  };
+  return s;
+}
+
+const std::set<std::string>& mutable_modify_prefixes() {
+  static const std::set<std::string> s{
+    "prompt", "metadata", "toolArgs"
+  };
+  return s;
+}
+
+std::string root_segment(const std::string& dotted) {
+  const auto dot = dotted.find('.');
+  return dot == std::string::npos ? dotted : dotted.substr(0, dot);
+}
+
+std::vector<std::string> split_dotted(const std::string& dotted) {
+  std::vector<std::string> parts;
+  size_t start = 0;
+  while (start <= dotted.size()) {
+    size_t dot = dotted.find('.', start);
+    if (dot == std::string::npos) {
+      parts.push_back(dotted.substr(start));
+      break;
+    }
+    parts.push_back(dotted.substr(start, dot - start));
+    start = dot + 1;
+  }
+  return parts;
+}
+
+void validate_predicate(const Json& node, const std::string& path, std::vector<std::string>& errors) {
+  if (!node.is_object() || node.object().empty()) {
+    errors.push_back(path + ": predicate must be a non-empty object");
+    return;
+  }
+  const auto& obj = node.object();
+  if (auto it = obj.find("all"); it != obj.end()) {
+    if (!it->second.is_array()) {
+      errors.push_back(path + ".all: must be a list");
+    } else {
+      const auto& arr = it->second.array();
+      for (size_t i = 0; i < arr.size(); ++i) {
+        validate_predicate(arr[i], path + ".all[" + std::to_string(i) + "]", errors);
+      }
+    }
+    return;
+  }
+  if (auto it = obj.find("any"); it != obj.end()) {
+    if (!it->second.is_array()) {
+      errors.push_back(path + ".any: must be a list");
+    } else {
+      const auto& arr = it->second.array();
+      for (size_t i = 0; i < arr.size(); ++i) {
+        validate_predicate(arr[i], path + ".any[" + std::to_string(i) + "]", errors);
+      }
+    }
+    return;
+  }
+  if (auto it = obj.find("not"); it != obj.end()) {
+    validate_predicate(it->second, path + ".not", errors);
+    return;
+  }
+  const std::string field = node.at("field").as_string();
+  const std::string op = node.at("op").as_string();
+  if (field.empty()) {
+    errors.push_back(path + ".field: missing string field");
+    return;
+  }
+  if (forbidden_field_prefixes().count(root_segment(field))) {
+    errors.push_back(path + ": forbidden policy field '" + field + "' (invariant 2.3)");
+  }
+  if (!valid_ops().count(op)) {
+    errors.push_back(path + ".op: invalid operator '" + op + "'");
+  }
+}
+
+std::pair<bool, const Json*> lookup_path(const Json& payload, const std::string& dotted) {
+  const Json* cur = &payload;
+  for (const auto& part : split_dotted(dotted)) {
+    if (!cur->is_object()) return {false, nullptr};
+    auto it = cur->object().find(part);
+    if (it == cur->object().end()) return {false, nullptr};
+    cur = &it->second;
+  }
+  return {true, cur};
+}
+
+bool eval_predicate(const Json& pred, const Json& payload) {
+  if (!pred.is_object()) throw std::runtime_error("predicate not object");
+  const auto& obj = pred.object();
+  if (auto it = obj.find("all"); it != obj.end()) {
+    for (const auto& child : it->second.array()) {
+      if (!eval_predicate(child, payload)) return false;
+    }
+    return true;
+  }
+  if (auto it = obj.find("any"); it != obj.end()) {
+    for (const auto& child : it->second.array()) {
+      if (eval_predicate(child, payload)) return true;
+    }
+    return false;
+  }
+  if (auto it = obj.find("not"); it != obj.end()) {
+    return !eval_predicate(it->second, payload);
+  }
+  const std::string field = pred.at("field").as_string();
+  if (forbidden_field_prefixes().count(root_segment(field))) {
+    throw std::runtime_error("Forbidden field " + field);
+  }
+  const std::string op = pred.at("op").as_string();
+  const auto [found, val] = lookup_path(payload, field);
+  if (op == "exists") return found;
+  if (op == "absent") return !found;
+  if (!found || !val) return false;
+  const Json& target = pred.at("value");
+  if (op == "eq") return kline::jcs(*val) == kline::jcs(target);
+  if (op == "ne") return kline::jcs(*val) != kline::jcs(target);
+  if (op == "in") {
+    if (!target.is_array()) return false;
+    const std::string canonVal = kline::jcs(*val);
+    for (const auto& item : target.array()) {
+      if (kline::jcs(item) == canonVal) return true;
+    }
+    return false;
+  }
+  if (op == "notIn") {
+    if (!target.is_array()) return false;
+    const std::string canonVal = kline::jcs(*val);
+    for (const auto& item : target.array()) {
+      if (kline::jcs(item) == canonVal) return false;
+    }
+    return true;
+  }
+  if (op == "prefix") {
+    return val->is_string() && target.is_string() &&
+           val->as_string().rfind(target.as_string(), 0) == 0;
+  }
+  throw std::runtime_error("Unsupported operator: " + op);
+}
+
+void redact_path(Json& payload, const std::string& dotted) {
+  auto parts = split_dotted(dotted);
+  if (parts.empty()) return;
+  Json* cur = &payload;
+  for (size_t i = 0; i + 1 < parts.size(); ++i) {
+    if (!cur->is_object()) return;
+    auto it = cur->object().find(parts[i]);
+    if (it == cur->object().end()) return;
+    cur = &it->second;
+  }
+  if (!cur->is_object()) return;
+  auto it = cur->object().find(parts.back());
+  if (it != cur->object().end()) {
+    it->second = Json(std::string("[REDACTED]"));
+  }
+}
+
+Json make_deny_record(const std::string& hook,
+                      const std::string& reason,
+                      const std::string& digest,
+                      const std::string& requestId,
+                      const std::string& sessionId,
+                      const Json& clock) {
+  return Json::Object{
+    {"hook", hook},
+    {"disposition", "deny"},
+    {"reason", reason},
+    {"policyDigest", digest},
+    {"requestId", requestId},
+    {"sessionId", sessionId},
+    {"clock", clock},
+  };
+}
+
+std::string lower_ascii(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return s;
+}
+
+std::string trim_ascii(std::string s) {
+  const auto first = s.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) return "";
+  const auto last = s.find_last_not_of(" \t\r\n");
+  return s.substr(first, last - first + 1);
+}
+
+std::string json_string_or_fallback(const Json& obj, const char* key, const std::string& fallback) {
+  const Json& v = obj.at(key);
+  if (v.is_string() && !v.as_string().empty()) return v.as_string();
+  return fallback;
+}
+
+} // namespace
+
+// ── K8 Crypto & Audit Chain ─────────────────────────────────────────────────
+
+std::string to_lower_hex(const std::vector<uint8_t>& bytes) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (uint8_t b : bytes) {
+    out.push_back(kHex[(b >> 4) & 0xF]);
+    out.push_back(kHex[b & 0xF]);
+  }
+  return out;
+}
+
+std::vector<uint8_t> from_hex(const std::string& hex) {
+  std::string cleaned;
+  cleaned.reserve(hex.size());
+  for (unsigned char c : hex) {
+    if (!std::isspace(c)) cleaned.push_back(static_cast<char>(c));
+  }
+  if (cleaned.size() % 2 != 0) throw std::runtime_error("Invalid hex string length");
+  std::vector<uint8_t> out;
+  out.reserve(cleaned.size() / 2);
+  auto nibble = [](char c) -> uint8_t {
+    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + (c - 'a'));
+    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + (c - 'A'));
+    throw std::runtime_error("Invalid hex character");
+  };
+  for (size_t i = 0; i < cleaned.size(); i += 2) {
+    out.push_back(static_cast<uint8_t>((nibble(cleaned[i]) << 4) | nibble(cleaned[i + 1])));
+  }
+  return out;
+}
+
+std::vector<uint8_t> sha256_raw(const std::string& bytes) {
+  std::vector<uint8_t> out(EVP_MAX_MD_SIZE);
+  unsigned int outLen = 0;
+  if (EVP_Digest(bytes.data(), bytes.size(), out.data(), &outLen, EVP_sha256(), nullptr) != 1) {
+    throw std::runtime_error("EVP_Digest(SHA256) failed");
+  }
+  out.resize(outLen);
+  return out;
+}
+
+std::string sha256_jcs(const Json& value) {
+  return kline::sha256_hex(kline::jcs(value));
+}
+
+std::vector<uint8_t> random_bytes(size_t len) {
+  std::vector<uint8_t> out(len);
+  if (len > 0 && RAND_bytes(out.data(), static_cast<int>(len)) != 1) {
+    throw std::runtime_error("RAND_bytes failed");
+  }
+  return out;
+}
+
+std::vector<uint8_t> hmac_sha256_raw(const std::vector<uint8_t>& key, const std::string& msg) {
+  std::vector<uint8_t> out(EVP_MAX_MD_SIZE);
+  unsigned int outLen = 0;
+  if (!HMAC(EVP_sha256(),
+            key.data(),
+            static_cast<int>(key.size()),
+            reinterpret_cast<const unsigned char*>(msg.data()),
+            msg.size(),
+            out.data(),
+            &outLen)) {
+    throw std::runtime_error("HMAC(SHA256) failed");
+  }
+  out.resize(outLen);
+  return out;
+}
+
+std::string hmac_sha256_jcs(const std::vector<uint8_t>& key, const Json& value) {
+  return to_lower_hex(hmac_sha256_raw(key, kline::jcs(value)));
+}
+
+bool constant_time_hex_equal(const std::string& a, const std::string& b) {
+  std::string al = lower_ascii(a);
+  std::string bl = lower_ascii(b);
+  if (al.size() != bl.size()) return false;
+  return CRYPTO_memcmp(al.data(), bl.data(), al.size()) == 0;
+}
+
+std::vector<uint8_t> hkdf_sha256(const std::vector<uint8_t>& ikm,
+                                 const std::string& info,
+                                 size_t length,
+                                 const std::vector<uint8_t>& salt) {
+  std::vector<uint8_t> actualSalt = salt.empty() ? std::vector<uint8_t>(32, 0) : salt;
+  std::string ikmStr(reinterpret_cast<const char*>(ikm.data()), ikm.size());
+  std::vector<uint8_t> prk = hmac_sha256_raw(actualSalt, ikmStr);
+
+  std::vector<uint8_t> okm;
+  okm.reserve(length + 32);
+  std::vector<uint8_t> prev;
+  uint8_t counter = 1;
+  while (okm.size() < length) {
+    std::string input;
+    input.reserve(prev.size() + info.size() + 1);
+    input.append(reinterpret_cast<const char*>(prev.data()), prev.size());
+    input.append(info);
+    input.push_back(static_cast<char>(counter));
+    prev = hmac_sha256_raw(prk, input);
+    okm.insert(okm.end(), prev.begin(), prev.end());
+    ++counter;
+  }
+  okm.resize(length);
+  return okm;
+}
+
+std::vector<uint8_t> derive_session_key(const std::vector<uint8_t>& masterKey,
+                                        const std::string& sessionId) {
+  return hkdf_sha256(masterKey, std::string(kReA2aVersion) + ":session:" + sessionId, 32);
+}
+
+std::string sign_instance_verdict(const std::vector<uint8_t>& instanceKey, const Json& votePayload) {
+  Json canonicalTuple = Json::Object{
+    {"voteId", votePayload.at("voteId")},
+    {"instanceUuid", votePayload.at("instanceUuid")},
+    {"corpusDigest", votePayload.at("corpusDigest")},
+    {"contextDigest", votePayload.at("contextDigest")},
+    {"verdict", votePayload.at("verdict")},
+    {"chainHash", votePayload.at("chainHash")},
+  };
+  return hmac_sha256_jcs(instanceKey, canonicalTuple);
+}
+
+bool verify_instance_verdict(const std::vector<uint8_t>& instanceKey,
+                             const Json& votePayload,
+                             const std::string& signatureHex) {
+  const std::string expected = sign_instance_verdict(instanceKey, votePayload);
+  return constant_time_hex_equal(expected, signatureHex);
+}
+
+Json build_audit_chain(const Json::Array& steps, const std::vector<uint8_t>* sessionKey) {
+  Json::Array chain;
+  std::string prevHash = kGenesisPrevHash;
+  for (size_t seq = 0; seq < steps.size(); ++seq) {
+    const Json& step = steps[seq];
+    const std::string reqHash = sha256_jcs(step.at("requestPayload"));
+    Json entryVal = step.at("entry").is_object() ? step.at("entry") : Json(Json::Object{});
+    Json record = Json::Object{
+      {"seq", static_cast<double>(seq)},
+      {"prevHash", prevHash},
+      {"requestHash", reqHash},
+      {"hook", step.at("hook")},
+      {"disposition", step.at("disposition")},
+      {"reason", step.at("reason").is_string() ? step.at("reason") : Json(std::string(""))},
+      {"policyDigest", step.at("policyDigest")},
+      {"klineRef", step.at("klineRef")},
+      {"clock", step.at("clock")},
+      {"entry", entryVal},
+    };
+    const std::string chainHash = sha256_jcs(record);
+    Json::Object fullObj = record.object();
+    fullObj["chainHash"] = chainHash;
+    if (sessionKey != nullptr) {
+      fullObj["signature"] = hmac_sha256_jcs(*sessionKey, record);
+    }
+    chain.emplace_back(std::move(fullObj));
+    prevHash = chainHash;
+  }
+  return Json(chain);
+}
+
+std::vector<std::string> verify_audit_chain(const Json::Array& entries,
+                                            const std::vector<uint8_t>* sessionKey) {
+  std::vector<std::string> errors;
+  std::string expectedPrev = kGenesisPrevHash;
+  for (size_t idx = 0; idx < entries.size(); ++idx) {
+    const Json& item = entries[idx];
+    if (!item.at("seq").is_number() || static_cast<size_t>(item.at("seq").as_number()) != idx) {
+      errors.push_back("entry[" + std::to_string(idx) + "]: sequence mismatch");
+    }
+    if (item.at("prevHash").as_string() != expectedPrev) {
+      errors.push_back("entry[" + std::to_string(idx) + "]: prevHash mismatch");
+    }
+    Json::Object coreObj;
+    for (const char* k : {"seq", "prevHash", "requestHash", "hook", "disposition",
+                          "reason", "policyDigest", "klineRef", "clock", "entry"}) {
+      if (item.is_object() && item.object().count(k)) {
+        coreObj[k] = item.at(k);
+      }
+    }
+    Json core(coreObj);
+    const std::string computedChainHash = sha256_jcs(core);
+    if (item.at("chainHash").as_string() != computedChainHash) {
+      errors.push_back("entry[" + std::to_string(idx) + "]: chainHash mismatch");
+    }
+    if (sessionKey != nullptr) {
+      const std::string sig = item.at("signature").as_string();
+      const std::string expectedSig = hmac_sha256_jcs(*sessionKey, core);
+      if (!constant_time_hex_equal(sig, expectedSig)) {
+        errors.push_back("entry[" + std::to_string(idx) + "]: invalid HMAC signature");
+      }
+    }
+    expectedPrev = computedChainHash;
+  }
+  return errors;
+}
+
+// ── K7 Governance Policy Evaluator ──────────────────────────────────────────
+
+std::vector<std::string> validate_policy(const Json& policy, bool allowRuntimeModifyCheck) {
+  std::vector<std::string> errors;
+  if (!policy.is_object()) {
+    return {"policy document must be a JSON object"};
+  }
+  if (policy.at("policyVersion").as_string() != kPolicyVersion) {
+    errors.push_back(std::string("policyVersion must equal '") + kPolicyVersion + "'");
+  }
+  const Json& def = policy.at("default");
+  if (!def.is_object()) {
+    errors.push_back("missing mandatory 'default' block (policy must be total)");
+  } else {
+    const std::string dDisp = def.at("disposition").as_string();
+    if (dDisp != "allow" && dDisp != "deny") {
+      errors.push_back("default.disposition must be 'allow' or 'deny'");
+    }
+  }
+  const Json& rules = policy.at("rules");
+  if (!rules.is_array()) {
+    errors.push_back("'rules' must be a list");
+    return errors;
+  }
+  const auto& allowedByHook = hook_allowed_dispositions();
+  for (size_t idx = 0; idx < rules.array().size(); ++idx) {
+    const std::string prefix = "rules[" + std::to_string(idx) + "]";
+    const Json& rule = rules.array()[idx];
+    if (!rule.is_object()) {
+      errors.push_back(prefix + ": rule must be an object");
+      continue;
+    }
+    const std::string hook = rule.at("hook").as_string();
+    auto hookIt = allowedByHook.find(hook);
+    if (hookIt == allowedByHook.end()) {
+      errors.push_back(prefix + ".hook: unknown hook '" + hook + "'");
+    }
+    validate_predicate(rule.at("when"), prefix + ".when", errors);
+    const Json& then = rule.at("then");
+    if (!then.is_object()) {
+      errors.push_back(prefix + ".then: must be an object");
+      continue;
+    }
+    const std::string disp = then.at("disposition").as_string();
+    if (hookIt != allowedByHook.end() && !hookIt->second.count(disp)) {
+      if (!(allowRuntimeModifyCheck && disp == "modify")) {
+        errors.push_back(prefix + ".then.disposition: '" + disp + "' not allowed on '" + hook + "'");
+      }
+    }
+    if (disp == "modify" && !allowRuntimeModifyCheck && then.at("redact").is_array()) {
+      for (const auto& redactItem : then.at("redact").array()) {
+        const std::string redactPath = redactItem.as_string();
+        const std::string root = root_segment(redactPath);
+        if (immutable_modify_prefixes().count(root) || !mutable_modify_prefixes().count(root)) {
+          errors.push_back(prefix + ".then.redact: path '" + redactPath + "' violates modify invariance");
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+std::string policy_digest(const Json& policy) {
+  return sha256_jcs(policy);
+}
+
+EvalResult evaluate_policy(const std::optional<Json>& policy,
+                           const std::string& hook,
+                           const Json& payload,
+                           const Json* clockPtr,
+                           ReplayCache* replayCache,
+                           std::optional<long long> nowMs,
+                           long long skewMs,
+                           long long deferMaxMs,
+                           const std::string& simulateError) {
+  const Json effectiveClock = clockPtr
+    ? *clockPtr
+    : Json(Json::Object{{"instance", "test-instance"}, {"lamport", 1}, {"step", 0}});
+  const Json& req = payload.at("request");
+  std::string requestId = json_string_or_fallback(
+    req.is_object() ? req : payload, "requestId",
+    json_string_or_fallback(payload, "requestId", "missing-request-id"));
+  std::string sessionId = json_string_or_fallback(
+    req.is_object() ? req : payload, "sessionId",
+    json_string_or_fallback(payload, "sessionId", "missing-session-id"));
+  Json effectivePayload = payload;
+
+  if (!policy.has_value()) {
+    return {
+      make_deny_record(hook, "missing_policy_fail_closed", std::string(64, '0'),
+                       requestId, sessionId, effectiveClock),
+      effectivePayload,
+    };
+  }
+
+  const std::string digest = policy_digest(*policy);
+  if (!simulateError.empty()) {
+    return {
+      make_deny_record(hook, simulateError, digest, requestId, sessionId, effectiveClock),
+      effectivePayload,
+    };
+  }
+
+  if (!validate_policy(*policy, true).empty()) {
+    return {
+      make_deny_record(hook, "invalid_policy_fail_closed", digest, requestId, sessionId, effectiveClock),
+      effectivePayload,
+    };
+  }
+
+  if (replayCache != nullptr) {
+    const Json& reqObj = req.is_object() ? req : payload;
+    const std::string nonce = reqObj.at("nonce").as_string();
+    const Json& ts = reqObj.at("timestampMs");
+    if (nowMs.has_value() && ts.is_number()) {
+      const long long diff = std::llabs(*nowMs - static_cast<long long>(ts.as_number()));
+      if (diff > skewMs) {
+        return {
+          make_deny_record(hook, "clock_skew", digest, requestId, sessionId, effectiveClock),
+          effectivePayload,
+        };
+      }
+    }
+    const std::string reqKey = sessionId + ":" + requestId;
+    const std::string nonceKey = sessionId + ":" + nonce;
+    if (replayCache->requestIds.count(reqKey) ||
+        (!nonce.empty() && replayCache->nonces.count(nonceKey))) {
+      return {
+        make_deny_record(hook, "replay_detected", digest, requestId, sessionId, effectiveClock),
+        effectivePayload,
+      };
+    }
+    replayCache->requestIds.insert(reqKey);
+    if (!nonce.empty()) replayCache->nonces.insert(nonceKey);
+  }
+
+  std::optional<Json> matchedThen;
+  try {
+    for (const auto& rule : policy->at("rules").array()) {
+      if (rule.at("hook").as_string() != hook) continue;
+      if (eval_predicate(rule.at("when"), effectivePayload)) {
+        matchedThen = rule.at("then");
+        break;
+      }
+    }
+  } catch (const std::exception&) {
+    return {
+      make_deny_record(hook, "evaluation_error_fail_closed", digest, requestId, sessionId, effectiveClock),
+      effectivePayload,
+    };
+  }
+
+  const Json decisionSrc = matchedThen.has_value() ? *matchedThen : policy->at("default");
+  const std::string disposition = decisionSrc.at("disposition").as_string();
+  const std::string reason = decisionSrc.at("reason").as_string();
+
+  const auto& allowedMap = hook_allowed_dispositions();
+  auto hookIt = allowedMap.find(hook);
+  const bool modifyAllowed = hookIt != allowedMap.end() && hookIt->second.count("modify") > 0;
+
+  if (disposition == "modify") {
+    if (!modifyAllowed) {
+      return {
+        make_deny_record(hook, "modify_unsupported", digest, requestId, sessionId, effectiveClock),
+        effectivePayload,
+      };
+    }
+    if (decisionSrc.at("redact").is_array()) {
+      for (const auto& redactItem : decisionSrc.at("redact").array()) {
+        const std::string redactPath = redactItem.as_string();
+        const std::string root = root_segment(redactPath);
+        if (immutable_modify_prefixes().count(root) || !mutable_modify_prefixes().count(root)) {
+          return {
+            make_deny_record(hook, "modify_immutable_field_refused", digest, requestId, sessionId, effectiveClock),
+            effectivePayload,
+          };
+        }
+        redact_path(effectivePayload, redactPath);
+      }
+    }
+  }
+
+  Json::Object rec{
+    {"hook", hook},
+    {"disposition", disposition},
+    {"reason", reason},
+    {"policyDigest", digest},
+    {"requestId", requestId},
+    {"sessionId", sessionId},
+    {"clock", effectiveClock},
+  };
+  if (disposition == "defer") {
+    const long long rawDefer = decisionSrc.at("deferMs").is_number()
+      ? static_cast<long long>(decisionSrc.at("deferMs").as_number())
+      : deferMaxMs;
+    rec["deferMs"] = static_cast<double>(std::min(rawDefer, deferMaxMs));
+  }
+  return {Json(rec), effectivePayload};
+}
+
+// ── In-Process K2 A2A Service ───────────────────────────────────────────────
+
+A2AService::A2AService(std::string instanceUuid, int listenPort)
+  : instanceUuid_(std::move(instanceUuid)), listenPort_(listenPort) {
+  load_from_env();
+}
+
+Json A2AService::default_policy() {
+  return Json::Object{
+    {"policyVersion", kPolicyVersion},
+    {"default", Json::Object{{"disposition", "allow"}, {"reason", "default-allow"}}},
+    {"rules", Json::Array{
+      Json::Object{
+        {"id", "ask-explicit-approval"},
+        {"hook", "steps/userMessage"},
+        {"when", Json::Object{
+          {"field", "extension.dispatch.requiresApproval"},
+          {"op", "eq"},
+          {"value", true},
+        }},
+        {"then", Json::Object{
+          {"disposition", "ask"},
+          {"reason", "requires-distinct-approver"},
+        }},
+      },
+    }},
+  };
+}
+
+void A2AService::load_from_env() {
+  if (const char* en = std::getenv("RE_A2A_ENABLED"); en && *en) {
+    const std::string v = lower_ascii(en);
+    if (v == "false" || v == "0" || v == "off" || v == "no") enabled_ = false;
+  }
+
+  if (const char* keyFile = std::getenv("RE_A2A_SIGNING_KEY_FILE"); keyFile && *keyFile) {
+    try {
+      std::ifstream in(keyFile, std::ios::binary);
+      if (in) {
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string raw = ss.str();
+        const std::string trimmed = trim_ascii(raw);
+        if (trimmed.size() == 64 &&
+            std::all_of(trimmed.begin(), trimmed.end(),
+                        [](unsigned char c) { return std::isxdigit(c) != 0; })) {
+          masterKey_ = from_hex(trimmed);
+        } else if (!raw.empty()) {
+          masterKey_ = sha256_raw(raw);
+        }
+      }
+    } catch (...) {
+      masterKey_.clear();
+    }
+  }
+  if (masterKey_.empty()) {
+    masterKey_ = random_bytes(32);
+  }
+
+  if (const char* polPath = std::getenv("RE_A2A_POLICY_PATH"); polPath && *polPath) {
+    try {
+      std::ifstream in(polPath);
+      if (!in) {
+        policy_.reset();
+        policyError_ = std::string("Cannot open RE_A2A_POLICY_PATH: ") + polPath;
+        policyDigest_.clear();
+      } else {
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        Json parsed = json::parse(ss.str());
+        auto errs = validate_policy(parsed, false);
+        if (!errs.empty()) {
+          policy_.reset();
+          policyError_ = errs.front();
+          policyDigest_.clear();
+        } else {
+          policy_ = parsed;
+          policyError_.clear();
+          policyDigest_ = policy_digest(*policy_);
+        }
+      }
+    } catch (const std::exception& e) {
+      policy_.reset();
+      policyError_ = e.what();
+      policyDigest_.clear();
+    }
+  } else {
+    set_policy(default_policy());
+  }
+
+  load_directory();
+}
+
+void A2AService::load_directory() {
+  const char* dirEnv = std::getenv("RE_A2A_DIRECTORY_PATH");
+  const char* intEnv = std::getenv("INTEGRATIONS_CONFIG");
+  directoryPath_ = (dirEnv && *dirEnv)
+    ? std::string(dirEnv)
+    : ((intEnv && *intEnv) ? std::string(intEnv) : std::string("config/integrations.json"));
+  directoryAgentCount_ = 0;
+  try {
+    std::ifstream in(directoryPath_);
+    if (!in) return;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    Json doc = json::parse(ss.str());
+    const Json& agents = doc.at("a2aAgents");
+    if (agents.is_object()) directoryAgentCount_ = agents.object().size();
+    else if (agents.is_array()) directoryAgentCount_ = agents.array().size();
+    else if (doc.at("integrations").is_array()) directoryAgentCount_ = doc.at("integrations").array().size();
+  } catch (...) {
+    directoryAgentCount_ = 0;
+  }
+}
+
+void A2AService::set_policy(const Json& policy) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto errs = validate_policy(policy, false);
+  if (!errs.empty()) {
+    policy_.reset();
+    policyError_ = errs.front();
+    policyDigest_.clear();
+    return;
+  }
+  policy_ = policy;
+  policyError_.clear();
+  policyDigest_ = policy_digest(*policy_);
+}
+
+std::string A2AService::current_policy_digest() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return policyDigest_;
+}
+
+std::vector<uint8_t> A2AService::master_key() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return masterKey_;
+}
+
+Json A2AService::agent_card(const std::string& baseUrl) const {
+  const std::string url = baseUrl.empty()
+    ? ("https://127.0.0.1:" + std::to_string(listenPort_))
+    : baseUrl;
+  return Json::Object{
+    {"name", "RealityEngine Perception Engine (C++)"},
+    {"description", "Governed RealityEngine A2A v1.0.1 / OWASP ACS 0.1.5 perception endpoint"},
+    {"url", url},
+    {"version", kA2aVersion},
+    {"protocolVersion", "1.0"},
+    {"instanceUuid", instanceUuid_},
+    {"capabilities", Json::Object{
+      {"streaming", false},
+      {"pushNotifications", false},
+      {"extensions", Json::Array{
+        Json::Object{
+          {"uri", kExtensionUri},
+          {"description", "RealityEngine re-a2a-v0.1 frame, governance, and audit extension"},
+          {"required", true},
+        },
+      }},
+    }},
+    {"defaultInputModes", Json::Array{std::string("application/json")}},
+    {"defaultOutputModes", Json::Array{std::string("application/json")}},
+    {"skills", Json::Array{
+      Json::Object{
+        {"id", "perception-dispatch"},
+        {"name", "Perception Dispatch & Ingress"},
+        {"description", "Governed A2A dispatch and completion ingress"},
+      },
+    }},
+  };
+}
+
+Json A2AService::status_json() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return Json::Object{
+    {"participation", enabled_ ? "active" : "not-active"},
+    {"enabled", enabled_},
+    {"reA2aVersion", kReA2aVersion},
+    {"a2aVersion", kA2aVersion},
+    {"acsVersion", kAcsVersion},
+    {"policyDigest", policyDigest_.empty() ? Json(nullptr) : Json(policyDigest_)},
+    {"directory", Json::Object{
+      {"path", directoryPath_},
+      {"agentCount", static_cast<double>(directoryAgentCount_)},
+    }},
+    {"openSessions", static_cast<double>(sessionChains_.size())},
+    {"instanceUuid", instanceUuid_},
+  };
+}
+
+Json A2AService::list_asks(const std::string& statusFilter) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Json::Array items;
+  for (const auto& id : askOrder_) {
+    auto it = asks_.find(id);
+    if (it == asks_.end()) continue;
+    if (!statusFilter.empty() && it->second.at("status").as_string() != statusFilter) continue;
+    items.push_back(it->second);
+  }
+  return Json::Object{{"asks", Json(items)}};
+}
+
+Json A2AService::append_session_audit_locked(const std::string& sessionId,
+                                             const std::string& hook,
+                                             const Json& requestPayload,
+                                             const Json& decision,
+                                             const Json& clock) {
+  auto& chain = sessionChains_[sessionId];
+  const size_t seq = chain.size();
+  const std::string prevHash = chain.empty()
+    ? std::string(kGenesisPrevHash)
+    : chain.back().at("chainHash").as_string();
+  const std::string reqHash = sha256_jcs(requestPayload);
+  Json record = Json::Object{
+    {"seq", static_cast<double>(seq)},
+    {"prevHash", prevHash},
+    {"requestHash", reqHash},
+    {"hook", hook},
+    {"disposition", decision.at("disposition")},
+    {"reason", decision.at("reason").is_string() ? decision.at("reason") : Json(std::string(""))},
+    {"policyDigest", decision.at("policyDigest")},
+    {"klineRef", Json(nullptr)},
+    {"clock", clock},
+    {"entry", Json::Object{{"requestId", decision.at("requestId")}}},
+  };
+  const std::string chainHash = sha256_jcs(record);
+  const std::vector<uint8_t> sessionKey = derive_session_key(masterKey_, sessionId);
+  Json::Object fullObj = record.object();
+  fullObj["chainHash"] = chainHash;
+  fullObj["signature"] = hmac_sha256_jcs(sessionKey, record);
+  Json entry(fullObj);
+  chain.push_back(entry);
+  return entry;
+}
+
+bool A2AService::contains_forbidden_token_key(const Json& node) {
+  if (node.is_array()) {
+    for (const auto& item : node.array()) {
+      if (contains_forbidden_token_key(item)) return true;
+    }
+    return false;
+  }
+  if (!node.is_object()) return false;
+  for (const auto& [k, v] : node.object()) {
+    const std::string kl = lower_ascii(k);
+    if (kl == "token" || kl == "bearertoken" || kl == "accesstoken" || kl == "authorization") {
+      return true;
+    }
+    if (contains_forbidden_token_key(v)) return true;
+  }
+  return false;
+}
+
+std::optional<std::string> A2AService::header_ci(const std::map<std::string, std::string>& headers,
+                                                 const std::string& targetLower) {
+  for (const auto& [k, v] : headers) {
+    if (lower_ascii(k) == targetLower) return v;
+  }
+  return std::nullopt;
+}
+
+Json A2AService::jsonrpc_error(const Json& id, int code, const std::string& message, const Json& data) {
+  Json::Object err{
+    {"code", static_cast<double>(code)},
+    {"message", message},
+  };
+  if (!data.is_null()) err["data"] = data;
+  return Json::Object{
+    {"jsonrpc", "2.0"},
+    {"id", id},
+    {"error", Json(err)},
+  };
+}
+
+Json A2AService::jsonrpc_ok(const Json& id, const Json& result) {
+  return Json::Object{
+    {"jsonrpc", "2.0"},
+    {"id", id},
+    {"result", result},
+  };
+}
+
+std::pair<int, Json> A2AService::resolve_ask(const std::string& askId,
+                                             const Json& body,
+                                             const DispatchStatusCallback& onDispatchStatus) {
+  if (!body.is_object()) {
+    return {400, Json::Object{{"error", "ask resolution body must be a JSON object"}}};
+  }
+  const std::string decision = body.at("decision").as_string();
+  const std::string approver = body.at("approver").as_string();
+  const std::string resReason = body.at("reason").as_string();
+  if ((decision != "approve" && decision != "deny") || approver.empty()) {
+    return {400, Json::Object{{"error", "decision ('approve'|'deny') and non-empty approver are required"}}};
+  }
+
+  Json updatedAsk;
+  std::string dispatchId;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = asks_.find(askId);
+    if (it == asks_.end()) {
+      return {404, Json::Object{{"error", "Ask not found"}}};
+    }
+    Json& ask = it->second;
+    if (ask.at("status").as_string() != "pending") {
+      return {409, Json::Object{{"error", "Ask already resolved"}}};
+    }
+    const std::string preparer = ask.at("preparer").as_string();
+    if (approver == preparer) {
+      return {403, Json::Object{{"error", "approver must differ from preparer"}}};
+    }
+    const long long now = unix_now_ms();
+    ask.object()["status"] = decision == "approve" ? "approved" : "denied";
+    ask.object()["approver"] = approver;
+    ask.object()["resolvedAt"] = static_cast<double>(now);
+    if (!resReason.empty()) ask.object()["resolutionReason"] = resReason;
+
+    const std::string sessionId = ask.at("sessionId").as_string();
+    dispatchId = ask.at("dispatchId").as_string();
+    const long long seq = ++sequenceCounter_;
+    const Json clock = Json::Object{
+      {"instance", instanceUuid_},
+      {"lamport", static_cast<double>(seq)},
+      {"step", static_cast<double>(seq)},
+    };
+    const Json govRec = Json::Object{
+      {"hook", "steps/askResolution"},
+      {"disposition", decision == "approve" ? "allow" : "deny"},
+      {"reason", resReason.empty() ? decision : resReason},
+      {"policyDigest", policyDigest_.empty() ? std::string(64, '0') : policyDigest_},
+      {"requestId", askId},
+      {"sessionId", sessionId},
+      {"clock", clock},
+    };
+    append_session_audit_locked(sessionId, "steps/askResolution", body, govRec, clock);
+    updatedAsk = ask;
+  }
+
+  if (onDispatchStatus && !dispatchId.empty()) {
+    onDispatchStatus(dispatchId, decision == "approve" ? "unparked" : "failed");
+  }
+  return {200, Json::Object{{"success", true}, {"ask", updatedAsk}}};
+}
+
+std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::string>& headers,
+                                            const Json& body,
+                                            const DispatchStatusCallback& onDispatchStatus) {
+  if (!body.is_object()) {
+    return {400, jsonrpc_error(Json(nullptr), -32600, "Invalid JSON-RPC request object")};
+  }
+  const Json rpcId = body.object().count("id") ? body.at("id") : Json(nullptr);
+  if (body.at("jsonrpc").as_string() != "2.0" || body.at("method").as_string().empty()) {
+    return {400, jsonrpc_error(rpcId, -32600, "Invalid Request: expected jsonrpc '2.0' and method")};
+  }
+
+  if (auto ver = header_ci(headers, "a2a-version")) {
+    if (*ver != "1.0" && *ver != kA2aVersion) {
+      return {400, jsonrpc_error(rpcId, -32602, "Unsupported A2A-Version header")};
+    }
+  }
+  if (auto exts = header_ci(headers, "a2a-extensions")) {
+    if (exts->find(kExtensionUri) == std::string::npos) {
+      return {400, jsonrpc_error(rpcId, -32602, "Missing required re-a2a-v0.1 URI in A2A-Extensions")};
+    }
+  } else {
+    return {400, jsonrpc_error(rpcId, -32602, "Missing A2A-Extensions header")};
+  }
+
+  const std::string method = body.at("method").as_string();
+  const Json& params = body.at("params");
+
+  if (method == "tasks/get") {
+    const std::string taskId = params.at("id").as_string();
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tasks_.find(taskId);
+    if (it == tasks_.end()) {
+      return {404, jsonrpc_error(rpcId, -32004, "Task not found")};
+    }
+    return {200, jsonrpc_ok(rpcId, Json::Object{{"task", it->second}})};
+  }
+
+  if (method == "tasks/cancel") {
+    const std::string taskId = params.at("id").as_string();
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = tasks_.find(taskId);
+    if (it == tasks_.end()) {
+      return {404, jsonrpc_error(rpcId, -32004, "Task not found")};
+    }
+    it->second.object()["status"] = Json::Object{{"state", "TASK_STATE_CANCELED"}};
+    return {200, jsonrpc_ok(rpcId, Json::Object{{"task", it->second}})};
+  }
+
+  if (method != "message/send") {
+    return {404, jsonrpc_error(rpcId, -32601, "Method not found: " + method)};
+  }
+
+  if (!enabled_) {
+    return {503, jsonrpc_error(rpcId, -32002, "A2A participation is not-active")};
+  }
+
+  const Json& msg = params.at("message");
+  if (!msg.is_object()) {
+    return {400, jsonrpc_error(rpcId, -32602, "params.message object is required")};
+  }
+  const Json& ext = msg.at("metadata").at(kExtensionUri);
+  if (!ext.is_object()) {
+    return {400, jsonrpc_error(rpcId, -32602, "message.metadata must include re-a2a-v0.1 extension object")};
+  }
+  if (contains_forbidden_token_key(ext)) {
+    return {400, jsonrpc_error(rpcId, -32602, "token_in_extension_forbidden")};
+  }
+
+  const std::string sessionId = json_string_or_fallback(
+    msg, "contextId",
+    json_string_or_fallback(ext.at("context"), "contextId", "default"));
+  const Json& extDispatch = ext.at("dispatch");
+  const std::string dispatchId = json_string_or_fallback(extDispatch, "dispatchId", "");
+  const std::string msgId = json_string_or_fallback(msg, "messageId", "");
+  const std::string preparer = json_string_or_fallback(
+    extDispatch, "preparer",
+    json_string_or_fallback(extDispatch, "instanceUuid", instanceUuid_));
+  const std::string hook = json_string_or_fallback(ext, "hook", "steps/userMessage");
+
+  Json decision;
+  Json auditEntry;
+  std::string askId;
+  std::string taskId;
+  std::string disposition;
+  std::string effDispatchId = dispatchId;
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const long long seq = ++sequenceCounter_;
+    if (effDispatchId.empty()) effDispatchId = "dispatch-" + std::to_string(seq);
+    const std::string reqId = msgId.empty() ? ("req-" + std::to_string(seq)) : msgId;
+    const Json clock = Json::Object{
+      {"instance", instanceUuid_},
+      {"lamport", static_cast<double>(seq)},
+      {"step", static_cast<double>(seq)},
+    };
+    Json evalPayload = Json::Object{
+      {"request", Json::Object{
+        {"requestId", reqId},
+        {"sessionId", sessionId},
+        {"nonce", msg.at("nonce").is_string() ? msg.at("nonce") : Json(std::string(""))},
+        {"timestampMs", msg.at("timestampMs").is_number() ? msg.at("timestampMs") : Json(static_cast<double>(unix_now_ms()))},
+      }},
+      {"caller", params.at("caller").is_object() ? params.at("caller") : Json(Json::Object{{"service", "a2a-caller"}})},
+      {"extension", ext},
+      {"message", msg},
+    };
+    EvalResult res = evaluate_policy(policy_, hook, evalPayload, &clock, &replayCache_, unix_now_ms());
+    decision = res.decision;
+    auditEntry = append_session_audit_locked(sessionId, hook, evalPayload, decision, clock);
+    disposition = decision.at("disposition").as_string();
+
+    if (disposition == "ask") {
+      askId = "ask-" + std::to_string(seq);
+      Json askObj = Json::Object{
+        {"askId", askId},
+        {"dispatchId", effDispatchId},
+        {"sessionId", sessionId},
+        {"hook", hook},
+        {"reason", decision.at("reason")},
+        {"requestHash", auditEntry.at("requestHash")},
+        {"policyDigest", decision.at("policyDigest")},
+        {"preparer", preparer},
+        {"status", "pending"},
+      };
+      asks_[askId] = askObj;
+      askOrder_.push_back(askId);
+      while (askOrder_.size() > 256) {
+        asks_.erase(askOrder_.front());
+        askOrder_.erase(askOrder_.begin());
+      }
+    }
+
+    taskId = "task-" + std::to_string(seq);
+    const std::string taskState = (disposition == "ask")
+      ? "TASK_STATE_INPUT_REQUIRED"
+      : (disposition == "deny" ? "TASK_STATE_FAILED" : "TASK_STATE_COMPLETED");
+    Json taskObj = Json::Object{
+      {"id", taskId},
+      {"contextId", sessionId},
+      {"status", Json::Object{{"state", taskState}}},
+      {"artifacts", Json::Array{
+        Json::Object{
+          {"artifactId", "art-" + std::to_string(seq)},
+          {"parts", Json::Array{
+            Json::Object{{"data", Json::Object{
+              {"accepted", disposition == "allow"},
+              {"disposition", disposition},
+            }}},
+          }},
+          {"metadata", Json::Object{{kExtensionUri, ext}}},
+        },
+      }},
+    };
+    tasks_[taskId] = taskObj;
+    taskOrder_.push_back(taskId);
+    while (taskOrder_.size() > 256) {
+      tasks_.erase(taskOrder_.front());
+      taskOrder_.erase(taskOrder_.begin());
+    }
+  }
+
+  if (disposition == "deny") {
+    return {403, jsonrpc_error(rpcId, -32001, "Policy denied request", Json::Object{
+      {"decision", decision},
+      {"audit", auditEntry},
+    })};
+  }
+
+  if (disposition == "ask") {
+    if (onDispatchStatus && !dispatchId.empty()) {
+      onDispatchStatus(dispatchId, "parked");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {200, jsonrpc_ok(rpcId, Json::Object{
+      {"task", tasks_.at(taskId)},
+      {"askId", askId},
+      {"decision", decision},
+      {"audit", auditEntry},
+    })};
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  return {200, jsonrpc_ok(rpcId, Json::Object{
+    {"task", tasks_.at(taskId)},
+    {"decision", decision},
+    {"audit", auditEntry},
+  })};
+}
+
+} // namespace reality::a2a

@@ -89,7 +89,7 @@ engineering contract allows: a compile and unit-test gate, never verification.
 - Startup, corpus loading, and PE source state are common causes of parity drift.
 - **Machine ingestion and PE source membership** are governed by the canonical
   contract, not by this file. See "## Machine ingestion" below.
-- Keep `/api/machines`, `/api/engine/active`, `/api/perceive`, `/api/pe/*`, and MQTT behavior aligned with LSP and Scala.
+- Keep `/api/machines`, `/api/engine/active`, `/api/perceive`, `/api/pe/*`, K2 A2A routes (`docs/A2A_FRAMEWORK.md`), and MQTT behavior aligned with LSP and Scala.
 - OpenClaw/ACP environment defaults should match the root application map.
 - **Lane TLS** (RealityEngine_CI#668, this repo's #193). With `RE_TLS_CERT` set,
   the RE and PE serve TLS 1.3 with mTLS on their own ports, and call internal
