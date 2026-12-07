@@ -757,6 +757,123 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
       operationId: get_api_integrations_localai_ledger
+  /.well-known/agent-card.json:
+    get:
+      tags:
+      - Integrations
+      summary: Serve the engine instance A2A v1.0.1 Agent Card (re-a2a-v0.1, K2)
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Object'
+        '500':
+          $ref: '#/components/responses/InternalError'
+      operationId: get_well_known_agent_card_json
+  /a2a:
+    post:
+      tags:
+      - Integrations
+      summary: A2A v1.0.1 JSON-RPC 2.0 ingress endpoint (re-a2a-v0.1, K2)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - jsonrpc
+              - method
+              properties:
+                jsonrpc:
+                  type: string
+                id: {}
+                method:
+                  type: string
+                params:
+                  type: object
+                  additionalProperties: true
+              additionalProperties: true
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
+        '500':
+          $ref: '#/components/responses/InternalError'
+      operationId: post_a2a
+  /api/integrations/a2a/status:
+    get:
+      tags:
+      - Integrations
+      summary: A2A framework status, pinned versions, policy digest and directory (K2)
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Object'
+        '500':
+          $ref: '#/components/responses/InternalError'
+      operationId: get_api_integrations_a2a_status
+  /api/integrations/a2a/asks:
+    get:
+      tags:
+      - Integrations
+      summary: List dispatches held under ACS ask disposition (K2)
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Object'
+        '500':
+          $ref: '#/components/responses/InternalError'
+      operationId: get_api_integrations_a2a_asks
+  /api/integrations/a2a/asks/{id}:
+    post:
+      tags:
+      - Integrations
+      summary: Resolve a held ACS ask disposition (approve or deny by distinct approver, K2)
+      parameters:
+      - *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - decision
+              - approver
+              properties:
+                decision:
+                  type: string
+                  enum:
+                  - approve
+                  - deny
+                approver:
+                  type: string
+                reason:
+                  type: string
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      operationId: post_api_integrations_a2a_asks_id
   /api/dispatch/ledger:
     get:
       tags:

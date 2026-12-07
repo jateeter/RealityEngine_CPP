@@ -9,7 +9,7 @@ This repo contains the C++20 Reality Engine and Perception Engine implementation
 ## Development Rules
 
 - Use `make all`, not `make build`.
-- Treat RE routes, PE routes, machine loading, MQTT mapping, and PE source state as cross-engine contracts.
+- Treat RE routes, PE routes, machine loading, MQTT mapping, A2A Framework routes (`docs/A2A_FRAMEWORK.md`), and PE source state as cross-engine contracts.
 - Keep corpus loading pointed at `../RealityEngine_Machines/machines` unless a test intentionally overrides it.
 - Use structured JSON handling rather than ad hoc string manipulation.
 

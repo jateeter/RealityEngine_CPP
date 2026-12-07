@@ -1,0 +1,380 @@
+#include "reality/a2a_framework.hpp"
+#include "reality/kline.hpp"
+
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace reality;
+using namespace reality::a2a;
+
+static int failures = 0;
+#define CHECK(cond, what)                                                   \
+  do {                                                                      \
+    if (cond) std::cout << "  PASS: " << what << "\n";                     \
+    else { std::cout << "  FAIL: " << what << "  (" #cond ")\n"; ++failures; } \
+  } while (0)
+
+namespace {
+
+void test_jcs_and_audit_verdict() {
+  std::cout << "[suite] JCS canonical, HKDF/HMAC audit chain, and CI#929 verdict signing\n";
+
+  const Json jcsInput = json::parse(R"({
+    "z": 1.0,
+    "a": "café",
+    "b": -0.0,
+    "nested": { "k2": [true, false, null], "k1": 42 }
+  })");
+  CHECK(kline::jcs(jcsInput) ==
+          R"({"a":"café","b":0,"nested":{"k1":42,"k2":[true,false,null]},"z":1})",
+        "V-C1 JCS UTF-16 & ECMAScript numeric formatting");
+  CHECK(sha256_jcs(jcsInput) ==
+          "3e6913e93d2d99c64a89dac3380ae67e749407faeabdb3d2baedde717fc19b4c",
+        "V-C2 JCS SHA-256 matches frozen oracle");
+
+  const std::vector<uint8_t> masterKey = sha256_raw("re-a2a-v0.1-fixture-master");
+  const std::vector<uint8_t> instanceKey = sha256_raw("re-a2a-v0.1-fixture-instance");
+  const std::vector<uint8_t> sessionKey = derive_session_key(masterKey, "disp-42");
+
+  const Json stepsJson = json::parse(R"([
+    {
+      "hook": "steps/sessionStart",
+      "disposition": "allow",
+      "reason": "session-open",
+      "policyDigest": "cb61a963c6ded526ee784279f6f574760425049326c8a5331d8e4cada93861f3",
+      "klineRef": "kline-ifrs-99",
+      "clock": { "instance": "inst-cpp-1-0001", "lamport": 100, "step": 1 },
+      "requestPayload": { "sessionId": "disp-42", "step": 1 },
+      "entry": { "event": "sessionStart" }
+    },
+    {
+      "hook": "steps/sessionEnd",
+      "disposition": "allow",
+      "reason": "session-seal",
+      "policyDigest": "cb61a963c6ded526ee784279f6f574760425049326c8a5331d8e4cada93861f3",
+      "klineRef": "kline-ifrs-99",
+      "clock": { "instance": "inst-cpp-1-0001", "lamport": 105, "step": 2 },
+      "requestPayload": { "sessionId": "disp-42", "step": 2 },
+      "entry": { "event": "sessionEnd" }
+    }
+  ])");
+
+  const Json chain = build_audit_chain(stepsJson.array(), &sessionKey);
+  CHECK(chain.is_array() && chain.array().size() == 2, "Audit chain has 2 entries");
+  CHECK(chain.array()[0].at("chainHash").as_string() ==
+          "a1b1d844757e959b534cb1efd97c1dd4544ad551bf91b17b31ca1608cc65513c",
+        "V-A1 seq=0 chainHash matches golden fixture");
+  CHECK(chain.array()[0].at("signature").as_string() ==
+          "ad12c69b15e410c3ad51921c61d91c9994fddd5c3884a68bdcc0170dddfc74b4",
+        "V-A1 seq=0 HKDF HMAC signature matches golden fixture");
+  CHECK(chain.array()[1].at("chainHash").as_string() ==
+          "b49bf9e3393a17b62849d78198f62d1aa1cb7c4e43fbdc6b7d6f48ab1a696c17",
+        "V-A1 seq=1 chainHash matches golden fixture");
+  CHECK(chain.array()[1].at("signature").as_string() ==
+          "ed40a9cfe63762a0181afd5e497d19cafaab542be4827383f806d7c2299247d4",
+        "V-A1 seq=1 HKDF HMAC signature matches golden fixture");
+  CHECK(verify_audit_chain(chain.array(), &sessionKey).empty(), "verify_audit_chain accepts valid chain");
+
+  Json::Array tampered = chain.array();
+  tampered[0].object()["signature"] = std::string(64, 'f');
+  CHECK(!verify_audit_chain(tampered, &sessionKey).empty(), "V-A2 tampered audit signature rejected");
+
+  const Json verdictInput = json::parse(R"({
+    "voteId": "vote-77",
+    "instanceUuid": "inst-cpp-1-0001",
+    "corpusDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "contextDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "verdict": "allow"
+  })");
+  Json::Object voteWithChain = verdictInput.object();
+  voteWithChain["chainHash"] = chain.array()[1].at("chainHash");
+  const std::string sig = sign_instance_verdict(instanceKey, Json(voteWithChain));
+  CHECK(sig == "2c6818d8dd9bb442fdcc2b9dd1a93ffece8209e4bdf8b89c6e6dd1476d531479",
+        "V-A4 CI#929 verdict signature matches golden fixture");
+  CHECK(verify_instance_verdict(instanceKey, Json(voteWithChain), sig),
+        "verify_instance_verdict accepts genuine signature");
+  CHECK(!verify_instance_verdict(instanceKey, Json(voteWithChain), std::string(64, '0')),
+        "V-A2 bogus verdict signature rejected");
+}
+
+void test_policy_evaluation() {
+  std::cout << "[suite] K7 Governance policy evaluator (golden + negative cases)\n";
+
+  const Json clock = json::parse(R"({"instance":"inst-cpp-1-0001","lamport":200,"step":3})");
+  const Json pol = json::parse(R"({
+    "policyVersion": "re-a2a-policy-v0.1",
+    "default": { "disposition": "deny", "reason": "no-rule" },
+    "rules": [
+      {
+        "id": "allow-reply-from-langstack",
+        "hook": "steps/userMessage",
+        "when": {
+          "all": [
+            { "field": "caller.service", "op": "eq", "value": "localLangChainStack" },
+            { "field": "extension.dispatch.skill", "op": "in", "value": ["re.reply"] }
+          ]
+        },
+        "then": { "disposition": "allow", "reason": "langstack-reply" }
+      },
+      {
+        "id": "ask-high-risk-trigger",
+        "hook": "steps/agentTrigger",
+        "when": { "field": "target.tier", "op": "eq", "value": "privileged" },
+        "then": { "disposition": "ask", "reason": "requires-distinct-approver" }
+      },
+      {
+        "id": "allow-commit",
+        "hook": "steps/memoryStore",
+        "when": { "field": "caller.service", "op": "eq", "value": "localLangChainStack" },
+        "then": { "disposition": "allow", "reason": "commit-ok" }
+      }
+    ]
+  })");
+  CHECK(validate_policy(pol).empty(), "V-G2 policy validates cleanly");
+  CHECK(policy_digest(pol) ==
+          "cb61a963c6ded526ee784279f6f574760425049326c8a5331d8e4cada93861f3",
+        "V-G2 policyDigest matches frozen fixture");
+
+  auto c1 = evaluate_policy(pol, "steps/userMessage", json::parse(R"({
+    "request": {"requestId": "req-1", "sessionId": "disp-42"},
+    "caller": {"service": "localLangChainStack"},
+    "extension": {"dispatch": {"skill": "re.reply"}}
+  })"), &clock);
+  CHECK(c1.decision.at("disposition").as_string() == "allow" &&
+          c1.decision.at("reason").as_string() == "langstack-reply",
+        "V-G2 case 1 allow");
+
+  auto c2 = evaluate_policy(pol, "steps/agentTrigger", json::parse(R"({
+    "request": {"requestId": "req-2", "sessionId": "disp-42"},
+    "target": {"tier": "privileged"}
+  })"), &clock);
+  CHECK(c2.decision.at("disposition").as_string() == "ask" &&
+          c2.decision.at("reason").as_string() == "requires-distinct-approver",
+        "V-G2 case 2 ask");
+
+  auto c3 = evaluate_policy(pol, "steps/userMessage", json::parse(R"({
+    "request": {"requestId": "req-3", "sessionId": "disp-42"},
+    "caller": {"service": "unknownExternal"},
+    "extension": {"dispatch": {"skill": "re.reply"}}
+  })"), &clock);
+  CHECK(c3.decision.at("disposition").as_string() == "deny" &&
+          c3.decision.at("reason").as_string() == "no-rule",
+        "V-G2 case 3 default deny");
+
+  auto c4 = evaluate_policy(pol, "steps/memoryStore", json::parse(R"({
+    "request": {"requestId": "req-4", "sessionId": "disp-42"},
+    "caller": {"service": "localLangChainStack"},
+    "sourceMappingId": "acp-openclaw-completion",
+    "values": {"risk": 0.75}
+  })"), &clock);
+  CHECK(c4.decision.at("disposition").as_string() == "allow" &&
+          c4.effectivePayload.at("values").at("risk").as_number() == 0.75,
+        "V-G2 case 4 values intact");
+
+  // Negative V-G1: missing policy fails closed
+  auto failClosed = evaluate_policy(std::nullopt, "steps/userMessage", json::parse("{}"));
+  CHECK(failClosed.decision.at("disposition").as_string() == "deny" &&
+          failClosed.decision.at("reason").as_string() == "missing_policy_fail_closed",
+        "V-G1 missing policy fails closed");
+
+  // Negative V-G3: modify on memoryStore / immutable fields
+  const Json badMod = json::parse(R"({
+    "policyVersion": "re-a2a-policy-v0.1",
+    "default": { "disposition": "deny", "reason": "no-rule" },
+    "rules": [
+      {
+        "id": "bad-modify-commit",
+        "hook": "steps/memoryStore",
+        "when": { "field": "caller.service", "op": "eq", "value": "localLangChainStack" },
+        "then": { "disposition": "modify", "redact": ["prompt.text"] }
+      },
+      {
+        "id": "bad-modify-immutable-field",
+        "hook": "steps/userMessage",
+        "when": { "field": "caller.service", "op": "eq", "value": "localLangChainStack" },
+        "then": { "disposition": "modify", "redact": ["values.risk"] }
+      }
+    ]
+  })");
+  CHECK(!validate_policy(badMod, false).empty(), "V-G3 validate_policy rejects immutable modify");
+  auto m1 = evaluate_policy(badMod, "steps/memoryStore", json::parse(R"({
+    "request": {"requestId": "req-m-1", "sessionId": "sess-2"},
+    "caller": {"service": "localLangChainStack"},
+    "values": {"risk": 0.9}
+  })"));
+  CHECK(m1.decision.at("disposition").as_string() == "deny" &&
+          m1.decision.at("reason").as_string() == "modify_unsupported",
+        "V-G3 commit gate modify -> modify_unsupported");
+
+  auto m2 = evaluate_policy(badMod, "steps/userMessage", json::parse(R"({
+    "request": {"requestId": "req-m-2", "sessionId": "sess-2"},
+    "caller": {"service": "localLangChainStack"},
+    "values": {"risk": 0.9}
+  })"));
+  CHECK(m2.decision.at("disposition").as_string() == "deny" &&
+          m2.decision.at("reason").as_string() == "modify_immutable_field_refused",
+        "V-G3 modify immutable field refused");
+
+  // Negative V-G4: forbidden SLA field
+  const Json badSla = json::parse(R"({
+    "policyVersion": "re-a2a-policy-v0.1",
+    "default": {"disposition": "deny"},
+    "rules": [{"id": "illegal", "hook": "steps/agentTrigger",
+               "when": {"field": "slaSeconds", "op": "eq", "value": 60},
+               "then": {"disposition": "allow"}}]
+  })");
+  CHECK(!validate_policy(badSla).empty(), "V-G4 forbidden slaSeconds rejected");
+
+  // Negative V-G5: replay and clock skew
+  ReplayCache rc;
+  const long long nowMs = 1765056000000LL;
+  const Json replayPol = json::parse(R"({
+    "policyVersion": "re-a2a-policy-v0.1",
+    "default": {"disposition": "deny", "reason": "no-rule"},
+    "rules": [{"id": "ok", "hook": "steps/userMessage",
+               "when": {"field": "caller.service", "op": "eq", "value": "localLangChainStack"},
+               "then": {"disposition": "allow", "reason": "ok"}}]
+  })");
+  const Json p1 = json::parse(R"({
+    "request": {"requestId": "req-r-1", "sessionId": "sess-r", "nonce": "n-1", "timestampMs": 1765056000000},
+    "caller": {"service": "localLangChainStack"}
+  })");
+  const Json pSkew = json::parse(R"({
+    "request": {"requestId": "req-r-2", "sessionId": "sess-r", "nonce": "n-2", "timestampMs": 1765055000000},
+    "caller": {"service": "localLangChainStack"}
+  })");
+  CHECK(evaluate_policy(replayPol, "steps/userMessage", p1, nullptr, &rc, nowMs).decision.at("disposition").as_string() == "allow",
+        "V-G5 initial request allowed");
+  CHECK(evaluate_policy(replayPol, "steps/userMessage", p1, nullptr, &rc, nowMs).decision.at("reason").as_string() == "replay_detected",
+        "V-G5 replayed request denied");
+  CHECK(evaluate_policy(replayPol, "steps/userMessage", pSkew, nullptr, &rc, nowMs).decision.at("reason").as_string() == "clock_skew",
+        "V-G5 skewed timestamp denied");
+}
+
+void test_k2_service_routes_and_asks() {
+  std::cout << "[suite] K2 Agent Card, JSON-RPC /a2a, asks lifecycle, distinct approver guard\n";
+
+  A2AService svc("inst-pe-test-0001", 5300);
+  const Json card = svc.agent_card("");
+  CHECK(card.at("version").as_string() == "1.0.1", "Agent Card declares A2A 1.0.1");
+  CHECK(card.at("capabilities").at("extensions").array()[0].at("uri").as_string() == kExtensionUri &&
+          card.at("capabilities").at("extensions").array()[0].at("required").as_bool(),
+        "Agent Card requires re-a2a-v0.1 extension URI");
+
+  const Json status = svc.status_json();
+  CHECK(status.at("reA2aVersion").as_string() == "re-a2a-v0.1" &&
+          status.at("acsVersion").as_string() == "0.1.5" &&
+          status.at("enabled").as_bool(),
+        "Status endpoint matches K2 schema fields");
+
+  const std::map<std::string, std::string> headers{
+    {"A2A-Version", "1.0"},
+    {"A2A-Extensions", kExtensionUri},
+  };
+
+  // Token leak rejection (V-X2)
+  const Json tokenLeakRpc = Json::Object{
+    {"jsonrpc", "2.0"},
+    {"id", "rpc-leak"},
+    {"method", "message/send"},
+    {"params", Json::Object{
+      {"message", Json::Object{
+        {"messageId", "m-leak"},
+        {"contextId", "sess-leak"},
+        {"metadata", Json::Object{
+          {kExtensionUri, Json::Object{{"dispatch", Json::Object{{"dispatchId", "d-1"}}}, {"bearerToken", "secret"}}},
+        }},
+      }},
+    }},
+  };
+  auto [leakSt, leakBody] = svc.handle_rpc(headers, tokenLeakRpc);
+  CHECK(leakSt == 400 && leakBody.at("error").is_object(), "Token leak in extension rejected 400");
+
+  // Allow roundtrip
+  const Json extAllow = Json::Object{
+    {"dispatch", Json::Object{{"dispatchId", "disp-allow-1"}, {"instanceUuid", "inst-pe-test-0001"}}},
+    {"context", Json::Object{{"scope", "frame"}, {"contextId", "sess-1"}}},
+    {"frame", Json::Object{{"generation", 1}, {"echo", Json::Object{{"tag", "e1"}}}}},
+  };
+  const Json allowRpc = Json::Object{
+    {"jsonrpc", "2.0"},
+    {"id", "rpc-1"},
+    {"method", "message/send"},
+    {"params", Json::Object{
+      {"message", Json::Object{
+        {"messageId", "m-allow-1"},
+        {"contextId", "sess-1"},
+        {"metadata", Json::Object{{kExtensionUri, extAllow}}},
+      }},
+    }},
+  };
+  auto [allowSt, allowBody] = svc.handle_rpc(headers, allowRpc);
+  CHECK(allowSt == 200 &&
+          allowBody.at("result").at("task").at("status").at("state").as_string() == "TASK_STATE_COMPLETED",
+        "POST /a2a allow returns TASK_STATE_COMPLETED");
+
+  // Ask -> parked -> distinct approver guard -> unparked
+  std::vector<std::pair<std::string, std::string>> dispatchEvents;
+  auto cb = [&](const std::string& dId, const std::string& st) {
+    dispatchEvents.emplace_back(dId, st);
+  };
+  const Json askRpc = Json::Object{
+    {"jsonrpc", "2.0"},
+    {"id", "rpc-ask"},
+    {"method", "message/send"},
+    {"params", Json::Object{
+      {"message", Json::Object{
+        {"messageId", "m-ask-1"},
+        {"contextId", "sess-ask"},
+        {"metadata", Json::Object{
+          {kExtensionUri, Json::Object{
+            {"dispatch", Json::Object{
+              {"dispatchId", "disp-ask-1"},
+              {"instanceUuid", "inst-pe-test-0001"},
+              {"preparer", "agent-preparer"},
+              {"requiresApproval", true},
+            }},
+            {"context", Json::Object{{"scope", "frame"}, {"contextId", "sess-ask"}}},
+          }},
+        }},
+      }},
+    }},
+  };
+  auto [askSt, askBody] = svc.handle_rpc(headers, askRpc, cb);
+  const std::string askId = askBody.at("result").at("askId").as_string();
+  CHECK(askSt == 200 && !askId.empty() &&
+          askBody.at("result").at("task").at("status").at("state").as_string() == "TASK_STATE_INPUT_REQUIRED",
+        "Ask disposition parks task with INPUT_REQUIRED");
+  CHECK(dispatchEvents.size() == 1 && dispatchEvents[0] == std::make_pair(std::string("disp-ask-1"), std::string("parked")),
+        "Ask transitions dispatch record to parked");
+
+  auto [selfSt, _selfBody] = svc.resolve_ask(askId, Json::Object{
+    {"decision", "approve"}, {"approver", "agent-preparer"}
+  }, cb);
+  CHECK(selfSt == 403, "Self-approval (approver == preparer) returns 403");
+
+  auto [okSt, okBody] = svc.resolve_ask(askId, Json::Object{
+    {"decision", "approve"}, {"approver", "reviewer-distinct"}, {"reason", "verified"}
+  }, cb);
+  CHECK(okSt == 200 && okBody.at("ask").at("status").as_string() == "approved",
+        "Distinct approver approves pending ask");
+  CHECK(dispatchEvents.size() == 2 && dispatchEvents[1] == std::make_pair(std::string("disp-ask-1"), std::string("unparked")),
+        "Approval transitions dispatch record to unparked");
+
+  auto [dupSt, _dupBody] = svc.resolve_ask(askId, Json::Object{
+    {"decision", "deny"}, {"approver", "reviewer-distinct"}
+  }, cb);
+  CHECK(dupSt == 409, "Re-resolving already approved ask returns 409");
+}
+
+} // namespace
+
+int main() {
+  test_jcs_and_audit_verdict();
+  test_policy_evaluation();
+  test_k2_service_routes_and_asks();
+  std::cout << (failures ? "FAILED: " : "PASSED: ") << failures << " failure(s)\n";
+  return failures ? 1 : 0;
+}
