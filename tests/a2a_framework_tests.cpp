@@ -469,7 +469,7 @@ void test_k4_k6_k9_k10_k11_remainder() {
   setenv("RE_TLS", "on", 1);
   const Json tlsFail = svc.dispatch_a2a(Json::Object{
     {"dispatchId", "disp-tls-fail"},
-    {"targetUrl", "http://127.0.0.1:8090"},
+    {"targetUrl", "http://a2a-negative.invalid:8090"}, // insecure-transport: negative-test
   });
   unsetenv("RE_TLS");
   CHECK(tlsFail.at("status").as_string() == "failed" &&
