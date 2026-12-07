@@ -84,12 +84,20 @@ EvalResult evaluate_policy(const std::optional<Json>& policy,
 class A2AService {
 public:
   using DispatchStatusCallback = std::function<void(const std::string& dispatchId, const std::string& status)>;
+  using CommitIngressCallback = std::function<void(const Json& values, const Json& extension)>;
+  using OutboundTransport = std::function<std::pair<int, Json>(
+    const std::string& url,
+    const std::map<std::string, std::string>& headers,
+    const Json& rpcBody)>;
+  using McpExecutor = std::function<Json(const std::string& method, const Json& params)>;
 
   explicit A2AService(std::string instanceUuid, int listenPort = 5300);
 
   static Json default_policy();
 
   void set_policy(const Json& policy);
+  void load_directory(const std::string& path = "");
+  std::optional<Json> resolve_agent(const std::string& agentId) const;
   std::string instance_uuid() const { return instanceUuid_; }
   bool enabled() const { return enabled_; }
   std::string current_policy_digest() const;
@@ -104,7 +112,17 @@ public:
 
   std::pair<int, Json> handle_rpc(const std::map<std::string, std::string>& headers,
                                   const Json& body,
-                                  const DispatchStatusCallback& onDispatchStatus = {});
+                                  const DispatchStatusCallback& onDispatchStatus = {},
+                                  const CommitIngressCallback& onCommitIngress = {});
+
+  Json dispatch_a2a(const Json& request,
+                    const OutboundTransport& transport = {},
+                    const DispatchStatusCallback& onDispatchStatus = {});
+
+  Json wrap_mcp_call(const std::string& sessionId,
+                     const std::string& mcpMethod,
+                     const Json& params = Json(Json::Object{}),
+                     const McpExecutor& executor = {});
 
   std::vector<uint8_t> master_key() const;
 
@@ -114,6 +132,7 @@ private:
   bool enabled_ = true;
   std::string directoryPath_;
   size_t directoryAgentCount_ = 0;
+  std::map<std::string, Json> directoryAgents_;
 
   mutable std::mutex mutex_;
   std::optional<Json> policy_;
@@ -127,9 +146,18 @@ private:
   std::map<std::string, Json> tasks_;
   std::vector<std::string> taskOrder_;
   long long sequenceCounter_ = 0;
+  long long dispatchesTotal_ = 0;
+  long long decisionsAllow_ = 0;
+  long long decisionsDeny_ = 0;
+  long long decisionsAsk_ = 0;
+  long long mcpCallsTotal_ = 0;
+  long long commitsAllowed_ = 0;
+  long long commitsDenied_ = 0;
 
   void load_from_env();
-  void load_directory();
+  void record_disposition_metric_locked(const std::string& disposition);
+  static bool is_non_neg_int(const Json& val);
+  static std::string validate_frame_profile(const Json& ext);
   Json append_session_audit_locked(const std::string& sessionId,
                                    const std::string& hook,
                                    const Json& requestPayload,
