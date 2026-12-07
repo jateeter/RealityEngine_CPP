@@ -1,6 +1,9 @@
 #include "reality/a2a_framework.hpp"
 #include "reality/kline.hpp"
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <string>
@@ -369,12 +372,193 @@ void test_k2_service_routes_and_asks() {
   CHECK(dupSt == 409, "Re-resolving already approved ask returns 409");
 }
 
+void test_k4_k6_k9_k10_k11_remainder() {
+  std::cout << "[suite] K4 dispatch, K5 commit gate, K6 directory, K9 telemetry/AgBOM, K10 MCP, K11 mTLS gate\n";
+
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "cpp_a2a_k6_test.json";
+  {
+    std::ofstream out(tmpDir);
+    out << R"({
+      "a2a": {
+        "agents": {
+          "localLangChainStack": {
+            "url": "https://127.0.0.1:8090",
+            "skills": ["ifrs-steward"],
+            "mtls": true
+          }
+        }
+      }
+    })";
+  }
+
+  A2AService svc("inst-pe-test-0002", 5300);
+  svc.load_directory(tmpDir.string());
+  fs::remove(tmpDir);
+
+  auto resolved = svc.resolve_agent("localLangChainStack");
+  CHECK(resolved.has_value() && resolved->at("url").as_string() == "https://127.0.0.1:8090",
+        "K6 resolve_agent reads a2a.agents from integrations.json");
+  CHECK(!svc.resolve_agent("nonexistent-agent").has_value(), "K6 unknown agent returns nullopt");
+
+  // K4 outbound dispatch: completed -> delivered
+  std::vector<std::pair<std::string, std::string>> ledgerEvents;
+  std::string capturedUrl;
+  std::string capturedMsgId;
+  auto transportOk = [&](const std::string& url,
+                         const std::map<std::string, std::string>& hdrs,
+                         const Json& rpc) -> std::pair<int, Json> {
+    capturedUrl = url;
+    capturedMsgId = rpc.at("params").at("message").at("messageId").as_string();
+    (void)hdrs;
+    return {200, Json::Object{
+      {"jsonrpc", "2.0"},
+      {"id", rpc.at("id")},
+      {"result", Json::Object{
+        {"task", Json::Object{
+          {"id", "remote-task-1"},
+          {"contextId", rpc.at("params").at("message").at("contextId")},
+          {"status", Json::Object{{"state", "TASK_STATE_COMPLETED"}}},
+        }},
+      }},
+    }};
+  };
+  const Json dispRes = svc.dispatch_a2a(Json::Object{
+    {"dispatchId", "disp-k4-1"},
+    {"agentId", "localLangChainStack"},
+    {"skill", "ifrs-steward"},
+    {"prompt", "check frame"},
+  }, transportOk, [&](const std::string& d, const std::string& st) {
+    ledgerEvents.emplace_back(d, st);
+  });
+  CHECK(dispRes.at("status").as_string() == "delivered" &&
+          capturedUrl == "https://127.0.0.1:8090" &&
+          capturedMsgId == "re:inst-pe-test-0002:disp-k4-1:1" &&
+          ledgerEvents.size() == 1 && ledgerEvents[0].second == "delivered",
+        "K4 dispatch_a2a resolves directory, builds deterministic messageId, and maps COMPLETED -> delivered");
+
+  // K4 outbound dispatch: TASK_STATE_INPUT_REQUIRED -> parked
+  auto transportPark = [&](const std::string&, const std::map<std::string, std::string>&, const Json& rpc) {
+    return std::make_pair(200, Json::Object{
+      {"jsonrpc", "2.0"},
+      {"id", rpc.at("id")},
+      {"result", Json::Object{
+        {"task", Json::Object{
+          {"id", "remote-task-2"},
+          {"status", Json::Object{{"state", "TASK_STATE_INPUT_REQUIRED"}}},
+        }},
+      }},
+    });
+  };
+  const Json dispPark = svc.dispatch_a2a(Json::Object{
+    {"dispatchId", "disp-k4-2"},
+    {"agentId", "localLangChainStack"},
+  }, transportPark);
+  CHECK(dispPark.at("status").as_string() == "parked", "K4 INPUT_REQUIRED maps to parked");
+
+  // K4 ask -> parked before outbound send
+  const Json dispAsk = svc.dispatch_a2a(Json::Object{
+    {"dispatchId", "disp-k4-ask"},
+    {"agentId", "localLangChainStack"},
+    {"requiresApproval", true},
+  }, transportOk);
+  CHECK(dispAsk.at("status").as_string() == "parked" && !dispAsk.at("askId").as_string().empty(),
+        "K4 K7 ask holds dispatch as parked before outbound send");
+
+  // K11 boundary mTLS fail-closed when RE_TLS=on and plaintext target
+  setenv("RE_TLS", "on", 1);
+  const Json tlsFail = svc.dispatch_a2a(Json::Object{
+    {"dispatchId", "disp-tls-fail"},
+    {"targetUrl", "http://127.0.0.1:8090"},
+  });
+  unsetenv("RE_TLS");
+  CHECK(tlsFail.at("status").as_string() == "failed" &&
+          tlsFail.at("error").as_string().find("tls_profile_violation") != std::string::npos,
+        "K11 RE_TLS=on refuses plaintext outbound target");
+
+  // K5 ingress validation + commit gate
+  const std::map<std::string, std::string> headers{
+    {"A2A-Version", "1.0"},
+    {"A2A-Extensions", kExtensionUri},
+  };
+  const Json badFrame = Json::Object{
+    {"jsonrpc", "2.0"},
+    {"id", "k5-bad"},
+    {"method", "SendMessage"},
+    {"params", Json::Object{
+      {"message", Json::Object{
+        {"messageId", "m-k5-bad"},
+        {"metadata", Json::Object{
+          {kExtensionUri, Json::Object{
+            {"profile", Json::Array{std::string("frame")}},
+            {"dispatch", Json::Object{{"dispatchId", "d-k5-bad"}}},
+            {"frame", Json::Object{{"assetId", "a1"}}},
+          }},
+        }},
+      }},
+    }},
+  };
+  auto [badSt, badBody] = svc.handle_rpc(headers, badFrame);
+  CHECK(badSt == 400 && badBody.at("error").is_object(), "K5 rejects incomplete frame profile");
+
+  int commitCount = 0;
+  const Json goodCommit = Json::Object{
+    {"jsonrpc", "2.0"},
+    {"id", "k5-commit"},
+    {"method", "SendMessage"},
+    {"params", Json::Object{
+      {"message", Json::Object{
+        {"messageId", "m-k5-commit"},
+        {"contextId", "sess-k5"},
+        {"parts", Json::Array{Json::Object{{"data", Json::Object{{"values", Json::Object{{"risk", 0.5}}}}}}}},
+        {"metadata", Json::Object{
+          {kExtensionUri, Json::Object{
+            {"profile", Json::Array{std::string("dispatch"), std::string("frame")}},
+            {"dispatch", Json::Object{{"dispatchId", "d-k5-commit"}}},
+            {"frame", Json::Object{
+              {"assetId", "asset-k5"},
+              {"continuation", Json::Object{{"continuationId", "k1"}, {"generation", 1}}},
+            }},
+          }},
+        }},
+      }},
+    }},
+  };
+  auto [cSt, cBody] = svc.handle_rpc(headers, goodCommit, {}, [&](const Json& vals, const Json&) {
+    if (vals.at("risk").as_number() == 0.5) ++commitCount;
+  });
+  CHECK(cSt == 200 && cBody.at("result").at("committed").as_bool() && commitCount == 1,
+        "K5 SendMessage + valid frame invokes steps/memoryStore commit gate callback");
+
+  // K10 MCP wrapping
+  const Json mcpRes = svc.wrap_mcp_call("sess-mcp-1", "resources/read", Json::Object{{"uri", "https://pod.test/a.ttl"}},
+                                        [](const std::string& m, const Json&) {
+                                          return Json::Object{{"method", m}, {"ok", true}};
+                                        });
+  CHECK(mcpRes.at("allowed").as_bool() && mcpRes.at("hook").as_string() == "protocols/MCP/resources/read",
+        "K10 wrap_mcp_call gates resources/read under protocols/MCP/*");
+
+  const Json mcpTool = svc.wrap_mcp_call("sess-mcp-1", "tools/call", Json::Object{{"name", "ifrs.lookup"}});
+  CHECK(mcpTool.at("allowed").as_bool() && mcpTool.at("hook").as_string() == "steps/toolCallRequest",
+        "K10 wrap_mcp_call routes tools/call through steps/toolCallRequest + steps/toolCallResult");
+
+  // K9 Telemetry & AgBOM
+  const Json st = svc.status_json();
+  CHECK(st.at("telemetry").at("dispatchesTotal").as_number() >= 3 &&
+          st.at("telemetry").at("mcpCallsTotal").as_number() >= 2 &&
+          st.at("telemetry").at("commitsAllowed").as_number() >= 1 &&
+          st.at("agbom").at("mcpWrapped").as_bool() &&
+          st.at("directory").at("agents").is_array(),
+        "K9 status_json exposes telemetry counters, agbom, and directory agents");
+}
+
 } // namespace
 
 int main() {
   test_jcs_and_audit_verdict();
   test_policy_evaluation();
   test_k2_service_routes_and_asks();
+  test_k4_k6_k9_k10_k11_remainder();
   std::cout << (failures ? "FAILED: " : "PASSED: ") << failures << " failure(s)\n";
   return failures ? 1 : 0;
 }
