@@ -1340,8 +1340,55 @@ static void verify_clone_space() {
   std::cout << "clone space: ok\n";
 }
 
+
+// SURFACE_SPEC "A machine's alphabets" (RealityEngine_CI#1029): {"value": -1}
+// accepts every input cell before any comparator; misuse is refused like a
+// machine that is not disjoint. FOLD_PLACEMENT.md: a chain fold reads each
+// contribution as the nearest member of the output alphabet (Machines#503).
+static void verify_dont_care_and_alphabet_fold() {
+  const std::string dc = R"({"version": "1.0.0", "machine": {"name": "DC", "matchAlgorithm": "equals",
+    "perceptualMapping": {"input": {"offset": 0, "length": 2}, "output": {"offset": 2, "length": 2}},
+    "sequences": [{"id": "set", "events": [
+      {"id": "e", "isInitial": true, "elements": [{"value": 1}, {"value": -1}],
+       "outputEvents": [{"id": "o", "vector": [1, 0]}]}]}]}})";
+  Machine m = load_machine_from_json_string(dc, "machine-dc");
+  const auto events = m.sequence_map().at("set").all_vectors();
+  assert(events.size() == 1);
+  const RealityEvent& e = events[0];
+  assert(e.elements[1].dontCare && !e.elements[0].dontCare);
+  const std::vector<std::optional<ComparatorType>> overrides{
+    std::nullopt, ComparatorType::Equals, ComparatorType::Gte, ComparatorType::Threshold, ComparatorType::Pattern};
+  for (const auto& o : overrides) {
+    for (double cell : {0.0, 1.0, 0.5, 7.0}) assert(e.match({1.0, cell}, o).matched);
+    assert(!e.match({0.0, 1.0}, o).matched);
+  }
+  assert(m.outputAlphabet == std::vector<double>({0.0, 1.0}));
+
+  const std::vector<std::string> misuse{
+    R"({"version": "1.0.0", "machine": {"name": "Bad", "sequences": [{"id": "s", "events": [{"id": "e", "isInitial": true, "elements": [{"value": -1, "threshold": 0.5}]}]}]}})",
+    R"({"version": "1.0.0", "machine": {"name": "Bad", "sequences": [{"id": "s", "events": [{"id": "e", "isInitial": true, "elements": [{"value": -1, "comparatorType": "equals"}]}]}]}})",
+    R"({"version": "1.0.0", "machine": {"name": "Bad", "sequences": [{"id": "s", "events": [{"id": "e", "isInitial": true, "elements": [{"value": 1}], "outputEvents": [{"id": "o", "vector": [1, -1]}]}]}]}})"};
+  for (const auto& doc : misuse) {
+    bool refused = false;
+    try { load_machine_from_json_string(doc, "machine-bad"); }
+    catch (const DontCareMisuse& x) {
+      refused = x.machine == "Bad" && x.events == std::vector<std::string>{"e"} && x.error == "don't-care symbol misused";
+    }
+    assert(refused);
+  }
+  load_machine_from_json_string(R"({"version": "1.0.0", "machine": {"name": "Ok", "sequences": [{"id": "s", "events": [{"id": "e", "isInitial": true, "elements": [{"value": -1.0, "metadata": {}}]}]}]}})", "machine-ok");
+
+  const std::vector<double> ifrs{0.0, 0.5, 1.0};
+  assert(*fold_outputs({{0.5, 0, 0, 0}}, OutputMergeTransformation::Join, std::nullopt, &ifrs) == Vector({0.5, 0, 0, 0}));
+  assert(*fold_outputs({{0.5, 0, 0, 0}, {0, 1, 0, 0}}, OutputMergeTransformation::Join, std::nullopt, &ifrs) == Vector({0.5, 1, 0, 0}));
+  const std::vector<double> ints{0, 1, 2, 3};
+  assert(*fold_outputs({{1, 0, 2.9999999996, -1}, {1, 1, 1}}, OutputMergeTransformation::Join, std::nullopt, &ints) == Vector({1, 1, 3, 0}));
+  assert(*fold_outputs({{0.75}}, OutputMergeTransformation::Join, std::nullopt, &ifrs) == Vector({1.0}));
+}
+
 int main() {
   verify_instance_clock();
+  verify_dont_care_and_alphabet_fold();
   verify_clone_space();
   verify_fold_declared_rule();
   // Minted ids are time-ordered UUIDs (RealityEngine_CI#518, #281): canonical

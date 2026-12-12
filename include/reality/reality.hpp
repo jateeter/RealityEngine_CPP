@@ -106,9 +106,16 @@ inline constexpr bool kRefuseChainFoldWithoutTop = true;
 //   - StrongConjunction/StrongDisjunction genuinely need it, and REFUSE —
 //     returning nullopt, presenting nothing — when it is absent. See
 //     kRefuseChainFoldWithoutTop for why no fallback value is sound.
+//
+// `alphabet` is the machine's output alphabet as a chain (every value of its
+// outputEvents vectors, 0 included, ascending). With one, each contributed
+// cell is read as its nearest member, a tie going to the larger; without one,
+// as the nearest integer (RealityEngine_CI docs/FOLD_PLACEMENT.md,
+// RealityEngine_Machines#503).
 std::optional<Vector> fold_outputs(const std::vector<Vector>& outputs,
                                    OutputMergeTransformation t,
-                                   std::optional<int> chainTop = std::nullopt);
+                                   std::optional<int> chainTop = std::nullopt,
+                                   const std::vector<double>* alphabet = nullptr);
 // A machine's declared fold operator applied over [0..1] to a source value `s`
 // and the OSRE value `o` (ARBITER_CONTRACT.md §4.4b). Unknown names fold as the
 // default, `or`.
@@ -144,10 +151,16 @@ struct StorageFootprint {
   double shrinkFactor = 0.0;
 };
 
+// The element value that stands for "any value" (SURFACE_SPEC "A machine's
+// alphabets", RealityEngine_CI#1029): not a letter of the input alphabet.
+constexpr double kDontCareSymbol = -1.0;
+
 struct VectorElement {
   double value = 0.0;
   std::optional<ComparatorType> comparatorType;
   std::optional<double> threshold;
+  // {"value": -1}: accepts every input cell, decided before any comparator.
+  bool dontCare = false;
 };
 
 struct MatchResult {
@@ -336,6 +349,9 @@ public:
   std::optional<PerceptualMapping> perceptualMapping;
   ComparatorType matchAlgorithm = ComparatorType::Gte;
   OutputMergeTransformation outputMergeTransformation = OutputMergeTransformation::Or;
+  // The output alphabet as a chain: every value of the outputEvents vectors,
+  // 0 included, ascending. Read by the chain folds (fold_outputs).
+  std::vector<double> outputAlphabet;
   // Machine registry copies do not perceive reality.
   //
   // add_machine stores every machine twice — once in the server's machine
@@ -1214,12 +1230,25 @@ struct LoadOptions {
 // nextEventIds entry names an event of its own sequence. The loader throws
 // this for a machine that fails, before anything is constructed; boot logs
 // and skips it, and the POST routes answer 422.
+//
+// It is also the base of every interning refusal that answers the same way
+// (`error` names which): DontCareMisuse below.
 struct NotDisjoint : std::runtime_error {
   std::string machine;
   std::vector<std::string> events;
-  NotDisjoint(std::string m, std::vector<std::string> e)
-      : std::runtime_error("CESs are not disjoint"), machine(std::move(m)), events(std::move(e)) {}
+  std::string error;
+  NotDisjoint(std::string m, std::vector<std::string> e, std::string err = "CESs are not disjoint")
+      : std::runtime_error(err), machine(std::move(m)), events(std::move(e)), error(std::move(err)) {}
 };
+// SURFACE_SPEC "A machine's alphabets": an element {"value": -1} that also
+// declares threshold or comparatorType, or -1 in an outputEvents vector.
+// Refused exactly like a machine that is not disjoint.
+struct DontCareMisuse : NotDisjoint {
+  DontCareMisuse(std::string m, std::vector<std::string> e)
+      : NotDisjoint(std::move(m), std::move(e), "don't-care symbol misused") {}
+};
+// The ids of the events that misuse the don't-care symbol, sorted and unique.
+std::vector<std::string> dont_care_violations(const Json& machine);
 // The event ids that break disjointness, sorted and unique; empty when the
 // machine's CESs are disjoint.
 std::vector<std::string> ces_disjoint_violations(const Json& machine);

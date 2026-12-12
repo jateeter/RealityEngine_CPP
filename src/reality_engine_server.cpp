@@ -2056,7 +2056,7 @@ private:
   static http::Response not_disjoint(const NotDisjoint& e) {
     Json::Array events;
     for (const auto& x : e.events) events.emplace_back(x);
-    http::Response r = ok(Json::Object{{"error", "CESs are not disjoint"}, {"machine", e.machine}, {"events", events}});
+    http::Response r = ok(Json::Object{{"error", e.error}, {"machine", e.machine}, {"events", events}});
     r.status = 422;
     return r;
   }
@@ -2101,6 +2101,7 @@ private:
     for (const auto& ej : body.at("elements").is_array() ? body.at("elements").array() : Json::Array{}) {
       VectorElement element;
       element.value = ej.at("value").as_number();
+      element.dontCare = element.value == kDontCareSymbol;
       if (ej.at("comparatorType").is_string()) element.comparatorType = comparator_from_string(ej.at("comparatorType").as_string());
       if (ej.at("threshold").is_number()) element.threshold = ej.at("threshold").as_number();
       elements.push_back(element);

@@ -304,19 +304,33 @@ constexpr long long kMvValueCeiling = 1LL << 40;
 // rule the Boolean path uses. Negatives and NaN floor at the chain bottom; the
 // `!(x > 0.0)` form catches NaN, which every ordered comparison would let
 // through.
-inline long long mv_value(const Vector& v, size_t i) {
+//
+// With the machine's output alphabet the member is the nearest letter of that
+// chain instead, a tie going to the larger (FOLD_PLACEMENT.md, Machines#503):
+// IFRS declares {0, 0.5, 1}, and reading its 0.5 as the integer 1 presented a
+// value the machine never asserted. An integer alphabet gives the same member
+// as the integer rule. Members are doubles: integers up to the 2^40 ceiling
+// are exact in a double, and so are their sums for any realistic n.
+inline double mv_value(const Vector& v, size_t i, const std::vector<double>* alphabet) {
   if (i >= v.size()) return 0;
   const double x = v[i];
   if (!(x > 0.0)) return 0;
+  if (alphabet && !alphabet->empty()) {
+    double best = alphabet->front();
+    for (double a : *alphabet)
+      if (std::abs(a - x) <= std::abs(best - x)) best = a;
+    return best;
+  }
   const long long n = std::llround(x);
-  return n < kMvValueCeiling ? n : kMvValueCeiling;
+  return static_cast<double>(n < kMvValueCeiling ? n : kMvValueCeiling);
 }
 
 }  // namespace
 
 std::optional<Vector> fold_outputs(const std::vector<Vector>& outputs,
                                    OutputMergeTransformation t,
-                                   std::optional<int> chainTop) {
+                                   std::optional<int> chainTop,
+                                   const std::vector<double>* alphabet) {
   // No completed Reality Event means no output. A machine that presents nothing
   // is not the same as one presenting zeros, and collapsing the two would have
   // the PE clear a region no machine wrote.
@@ -404,21 +418,21 @@ std::optional<Vector> fold_outputs(const std::vector<Vector>& outputs,
   }
   // Meet and DiscreteMedian never read k. Join reads it only as an early-exit
   // bound and is total without one, so an unbounded sentinel is safe for it.
-  const long long k = chainTop.value_or(0);
+  const double k = chainTop.value_or(0);
   const bool bounded = chainTop.has_value();
 
   // Loop-invariants hoisted out of the cell loop. The strong-conjunction
   // threshold k(n−1) depends only on the collection size, and the median's
   // selection index only on n — recomputing either per cell would be width
   // times more arithmetic for the same answer.
-  const long long conjunctionThreshold = k * (static_cast<long long>(n) - 1);
+  const double conjunctionThreshold = k * (static_cast<double>(n) - 1);
   const size_t medianIndex = (n - 1) / 2;
 
   // The median's scratch buffer, allocated once for the whole fold and refilled
   // per cell. std::nth_element permutes what it selects over, so it needs a
   // mutable copy; taking that copy inside the cell loop would put an allocation
   // in the hot path of every cell of every machine of every step.
-  std::vector<long long> scratch;
+  std::vector<double> scratch;
   if (t == OutputMergeTransformation::DiscreteMedian) scratch.resize(n);
 
   switch (t) {
@@ -426,12 +440,12 @@ std::optional<Vector> fold_outputs(const std::vector<Vector>& outputs,
     // which absorbs: no later contribution can lift a 0.
     case OutputMergeTransformation::Meet:
       for (size_t i = 0; i < width; ++i) {
-        long long acc = mv_value(outputs[0], i);
+        double acc = mv_value(outputs[0], i, alphabet);
         for (size_t j = 1; j < n && acc > 0; ++j) {
-          const long long v = mv_value(outputs[j], i);
+          const double v = mv_value(outputs[j], i, alphabet);
           if (v < acc) acc = v;
         }
-        out[i] = static_cast<double>(acc);
+        out[i] = acc;
       }
       break;
 
@@ -452,17 +466,17 @@ std::optional<Vector> fold_outputs(const std::vector<Vector>& outputs,
       // A contribution above k is a malformed corpus; reading it as k neither
       // fabricates a rung nor lets arrival order decide (RealityEngine_CI#158).
       for (size_t i = 0; i < width; ++i) {
-        long long acc = mv_value(outputs[0], i);
+        double acc = mv_value(outputs[0], i, alphabet);
         if (bounded && acc > k) acc = k;
         for (size_t j = 1; j < n; ++j) {
-          long long v = mv_value(outputs[j], i);
+          double v = mv_value(outputs[j], i, alphabet);
           if (bounded && v > k) v = k;
           if (v > acc) {
             acc = v;
             if (bounded && acc >= k) break;
           }
         }
-        out[i] = static_cast<double>(acc);
+        out[i] = acc;
       }
       break;
 
@@ -472,10 +486,9 @@ std::optional<Vector> fold_outputs(const std::vector<Vector>& outputs,
     // before the last contribution is read.
     case OutputMergeTransformation::StrongConjunction:
       for (size_t i = 0; i < width; ++i) {
-        long long total = 0;
-        for (size_t j = 0; j < n; ++j) total += mv_value(outputs[j], i);
-        out[i] = static_cast<double>(
-          total > conjunctionThreshold ? total - conjunctionThreshold : 0);
+        double total = 0;
+        for (size_t j = 0; j < n; ++j) total += mv_value(outputs[j], i, alphabet);
+        out[i] = total > conjunctionThreshold ? total - conjunctionThreshold : 0;
       }
       break;
 
@@ -484,12 +497,12 @@ std::optional<Vector> fold_outputs(const std::vector<Vector>& outputs,
     // contributions cannot move it back down.
     case OutputMergeTransformation::StrongDisjunction:
       for (size_t i = 0; i < width; ++i) {
-        long long total = 0;
+        double total = 0;
         for (size_t j = 0; j < n; ++j) {
-          total += mv_value(outputs[j], i);
+          total += mv_value(outputs[j], i, alphabet);
           if (total >= k) { total = k; break; }
         }
-        out[i] = static_cast<double>(total);
+        out[i] = total;
       }
       break;
 
@@ -504,10 +517,10 @@ std::optional<Vector> fold_outputs(const std::vector<Vector>& outputs,
     // rounding at the last bit could.
     case OutputMergeTransformation::DiscreteMedian:
       for (size_t i = 0; i < width; ++i) {
-        for (size_t j = 0; j < n; ++j) scratch[j] = mv_value(outputs[j], i);
+        for (size_t j = 0; j < n; ++j) scratch[j] = mv_value(outputs[j], i, alphabet);
         const auto mid = scratch.begin() + static_cast<std::ptrdiff_t>(medianIndex);
         std::nth_element(scratch.begin(), mid, scratch.end());
-        out[i] = static_cast<double>(scratch[medianIndex]);
+        out[i] = scratch[medianIndex];
       }
       break;
 
@@ -582,6 +595,13 @@ MatchResult RealityEvent::match(const Vector& input, std::optional<ComparatorTyp
   for (size_t i = 0; i < elements.size(); ++i) {
     const auto& elem = elements[i];
     double in = input[i];
+    if (elem.dontCare) {
+      // Decided before any comparator: the element's, the machine's
+      // matchAlgorithm and an override all do not apply. The graded score is
+      // outside the match contract; a don't care counts as a full match.
+      total += 1.0;
+      continue;
+    }
     ComparatorType type = overrideType.value_or(elem.comparatorType.value_or(matchAlgorithm));
     double score = 0.0;
     bool ok = false;
@@ -911,7 +931,8 @@ MachineTransitionResult Machine::process_input(const Vector& input, std::optiona
     if (!values.empty())
       merged = fold_outputs(values, outputMergeTransformation,
                             perceptualMapping ? perceptualMapping->outputAlphabetTop
-                                              : std::nullopt);
+                                              : std::nullopt,
+                            &outputAlphabet);
   }
 
   return {input, now_ms(), seqResults, decision.machineOutput,
@@ -1630,7 +1651,8 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
     std::optional<Vector> merged;
     {
       ScopedNs _(detail, phaseTimings.foldNs);
-      merged = fold_outputs(potentialOutputs, transformation, chainTop);
+      merged = fold_outputs(potentialOutputs, transformation, chainTop,
+                            machineIt != machines.end() ? &machineIt->second.outputAlphabet : nullptr);
     }
 
     // Named assignment rather than aggregate initialisation: the field order of
@@ -2717,6 +2739,23 @@ std::vector<std::string> ces_disjoint_violations(const Json& machine) {
   return {bad.begin(), bad.end()};
 }
 
+std::vector<std::string> dont_care_violations(const Json& machine) {
+  std::set<std::string> bad;
+  const auto isSymbol = [](const Json& v) { return v.is_number() && v.as_number() == kDontCareSymbol; };
+  for (const auto& sj : machine.at("sequences").is_array() ? machine.at("sequences").array() : Json::Array{}) {
+    for (const auto& vj : sj.at("events").is_array() ? sj.at("events").array() : Json::Array{}) {
+      const std::string id = vj.at("id").as_string();
+      for (const auto& ej : vj.at("elements").is_array() ? vj.at("elements").array() : Json::Array{})
+        if (isSymbol(ej.at("value")) && (!ej.at("threshold").is_null() || !ej.at("comparatorType").is_null()))
+          bad.insert(id);
+      for (const auto& oj : vj.at("outputEvents").is_array() ? vj.at("outputEvents").array() : Json::Array{})
+        for (const auto& c : oj.at("vector").is_array() ? oj.at("vector").array() : Json::Array{})
+          if (isSymbol(c)) bad.insert(id);
+    }
+  }
+  return {bad.begin(), bad.end()};
+}
+
 Machine load_machine_from_json_string(const std::string& raw,
                                       std::optional<std::string> overrideId,
                                       const LoadOptions& opts) {
@@ -2770,6 +2809,7 @@ Machine load_machine_from_json_string(const std::string& raw,
   if (opts.strictSta) sta::assert_sta_for_life_safety(root);
   const Json& m = enveloped ? root.at("machine") : root;
   if (auto bad = ces_disjoint_violations(m); !bad.empty()) throw NotDisjoint(m.at("name").as_string("unnamed"), bad);
+  if (auto bad = dont_care_violations(m); !bad.empty()) throw DontCareMisuse(m.at("name").as_string("unnamed"), bad);
   std::string id = overrideId.value_or(make_id("machine"));
   std::string name = m.at("name").as_string("unnamed");
   std::string desc = m.at("description").as_string();
@@ -2831,6 +2871,7 @@ Machine load_machine_from_json_string(const std::string& raw,
       for (const auto& ej : vj.at("elements").is_array() ? vj.at("elements").array() : Json::Array{}) {
         VectorElement e;
         e.value = ej.at("value").as_number();
+        e.dontCare = e.value == kDontCareSymbol;
         if (ej.at("comparatorType").is_string()) e.comparatorType = comparator_from_string(ej.at("comparatorType").as_string());
         if (ej.at("threshold").is_number()) e.threshold = ej.at("threshold").as_number();
         elems.push_back(e);
@@ -2852,6 +2893,15 @@ Machine load_machine_from_json_string(const std::string& raw,
   // body declared, minus what ingestion assigns.
   machine.declared = m;
   if (machine.declared.is_object()) machine.declared.object().erase("id");
+  {
+    std::set<double> alphabet{0.0};
+    for (const auto& sj : m.at("sequences").is_array() ? m.at("sequences").array() : Json::Array{})
+      for (const auto& vj : sj.at("events").is_array() ? sj.at("events").array() : Json::Array{})
+        for (const auto& oj : vj.at("outputEvents").is_array() ? vj.at("outputEvents").array() : Json::Array{})
+          for (double v : json::to_numbers(oj.at("vector")))
+            if (!std::isnan(v)) alphabet.insert(v);
+    machine.outputAlphabet.assign(alphabet.begin(), alphabet.end());
+  }
   return machine;
 }
 
@@ -2874,7 +2924,7 @@ std::vector<Machine> load_machines_from_directory(const std::string& directory, 
     catch (const NotDisjoint& e) {
       std::string ids;
       for (const auto& x : e.events) ids += (ids.empty() ? "" : ", ") + x;
-      std::cerr << "Refused " << file << " (" << e.machine << "): CESs are not disjoint: " << ids << "\n";
+      std::cerr << "Refused " << file << " (" << e.machine << "): " << e.error << ": " << ids << "\n";
     }
     catch (const std::exception& e) { std::cerr << "Failed to load " << file << ": " << e.what() << "\n"; }
   }
