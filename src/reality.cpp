@@ -276,7 +276,30 @@ bool binary_read(const PerceptualMapping& m) { return m.outputCellRead && *m.out
 std::vector<Vector> binary_cells(const std::vector<Vector>& outputs) {
   std::vector<Vector> out = outputs;
   for (auto& v : out)
-    for (auto& x : v) x = x >= 0.5 ? 1.0 : 0.0;
+    for (auto& x : v) x = std::isnan(x) ? -1.0 : x >= 0.5 ? 1.0 : 0.0;
+  return out;
+}
+
+std::optional<Vector> binary_fold(const std::vector<Vector>& outputs,
+                                  OutputMergeTransformation t,
+                                  std::optional<int> chainTop) {
+  if (outputs.empty()) return std::nullopt;
+  const auto cells = binary_cells(outputs);
+  size_t width = 0;
+  for (const auto& o : cells) width = std::max(width, o.size());
+  Vector out;
+  out.reserve(width);
+  for (size_t i = 0; i < width; ++i) {
+    std::vector<Vector> column;
+    for (const auto& o : cells) {
+      const double x = i < o.size() ? o[i] : 0.0;  // past its end a contribution reads 0
+      if (x != -1.0) column.push_back(Vector{x});
+    }
+    if (column.empty()) { out.push_back(-1.0); continue; }
+    auto folded = fold_outputs(column, t, chainTop, nullptr);
+    if (!folded) return std::nullopt;  // a strong fold with no chain top
+    out.push_back((*folded)[0]);
+  }
   return out;
 }
 
@@ -969,10 +992,12 @@ MachineTransitionResult Machine::process_input(const Vector& input, std::optiona
       for (const auto& o : outs) values.push_back(o.vector);
     const bool binary = perceptualMapping && binary_read(*perceptualMapping);
     if (!values.empty())
-      merged = fold_outputs(binary ? binary_cells(values) : values, outputMergeTransformation,
-                            perceptualMapping ? perceptualMapping->outputAlphabetTop
-                                              : std::nullopt,
-                            binary ? nullptr : &outputAlphabet);
+      merged = binary ? binary_fold(values, outputMergeTransformation,
+                                    perceptualMapping ? perceptualMapping->outputAlphabetTop : std::nullopt)
+                      : fold_outputs(values, outputMergeTransformation,
+                                     perceptualMapping ? perceptualMapping->outputAlphabetTop
+                                                       : std::nullopt,
+                                     &outputAlphabet);
   }
 
   return {input, now_ms(), seqResults, decision.machineOutput,
@@ -1692,8 +1717,9 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
     {
       ScopedNs _(detail, phaseTimings.foldNs);
       const bool binary = binary_read(result.mapping);
-      merged = fold_outputs(binary ? binary_cells(potentialOutputs) : potentialOutputs, transformation, chainTop,
-                            !binary && machineIt != machines.end() ? &machineIt->second.outputAlphabet : nullptr);
+      merged = binary ? binary_fold(potentialOutputs, transformation, chainTop)
+                      : fold_outputs(potentialOutputs, transformation, chainTop,
+                                     machineIt != machines.end() ? &machineIt->second.outputAlphabet : nullptr);
     }
 
     // Named assignment rather than aggregate initialisation: the field order of
