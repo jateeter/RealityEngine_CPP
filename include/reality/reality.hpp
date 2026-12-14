@@ -69,6 +69,12 @@ std::string to_string(ArbiterRule r);
 std::string to_string(SimPattern p);
 std::string to_string(MatchAlgorithm a);
 ComparatorType comparator_from_string(const std::string& s);
+// A comparator name read when a machine is interned (SURFACE_SPEC 1.6.0, "The
+// comparator names, and what a load does with any other"): the four
+// implemented names and custom as comparator_from_string reads them, and any
+// other name as Gte. It never throws; the load warns instead
+// (comparator_warnings).
+ComparatorType comparator_from_declared(const std::string& s);
 ArbiterRule arbiter_from_string(const std::string& s);
 std::string to_string(OutputMergeTransformation t);
 OutputMergeTransformation output_merge_from_string(const std::string& s);
@@ -143,7 +149,22 @@ struct PerceptualMapping {
   // undefined without it and refuse rather than guess; every other
   // transformation ignores it.
   std::optional<int> outputAlphabetTop = std::nullopt;
+  // How a fold reads a contribution (RealityEngine_CI docs/FOLD_PLACEMENT.md,
+  // "How a contribution is read"): "alphabet" (the default) or "binary".
+  // Held only when declared, so the view reports it only then.
+  std::optional<std::string> outputCellRead = std::nullopt;
 };
+
+// The binary read is declared: every contribution reads 0 when below 0.5,
+// else 1, before any fold, Boolean gates included.
+bool binary_read(const PerceptualMapping& m);
+// Each contribution under the binary read: 0 when x < 0.5, else 1. The
+// comparison is strict, so 0.5 reads 1; NaN reads 0.
+std::vector<Vector> binary_cells(const std::vector<Vector>& outputs);
+// The load's comparator warnings for a machine object: one line per distinct
+// (field, name) that is not one of the four implemented comparators,
+// matchAlgorithm first, then comparatorType names sorted.
+std::vector<std::string> comparator_warnings(const std::string& machineName, const Json& m);
 
 struct StorageFootprint {
   size_t float64Bytes = 0;
