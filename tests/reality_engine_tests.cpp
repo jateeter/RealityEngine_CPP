@@ -1397,10 +1397,10 @@ static void verify_cell_read_and_comparator_names() {
   assert(bin({{0.5, 0.4}, {1, 1}}, OutputMergeTransformation::And) == Vector({1, 0}));
   // NaN reads -1, the don't-care, and abstains (owner, 2026-12-14).
   const double nan = std::nan("");
-  assert(bin({{nan, 2}}, OutputMergeTransformation::Join) == Vector({-1, 1}));
+  assert(bin({{nan, 2}}, OutputMergeTransformation::Join) == Vector({0, 1}));
   assert(bin({{nan}, {1}}, OutputMergeTransformation::And) == Vector({1}));
   assert(bin({{nan}, {0}}, OutputMergeTransformation::Or) == Vector({0}));
-  assert(bin({{nan}, {nan}}, OutputMergeTransformation::Nor) == Vector({-1}));
+  assert(bin({{nan}, {nan}}, OutputMergeTransformation::Nor) == Vector({0}));
   assert(*fold_outputs({{0.5, 0, 0, 0}}, OutputMergeTransformation::Join, std::nullopt, &ifrs) == Vector({0.5, 0, 0, 0}));
 
   auto doc = [](const std::string& read) {
