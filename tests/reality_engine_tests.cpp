@@ -1390,12 +1390,17 @@ static void verify_dont_care_and_alphabet_fold() {
 // comparator names, and what a load does with any other".
 static void verify_cell_read_and_comparator_names() {
   const std::vector<double> ifrs{0.0, 0.5, 1.0};
-  auto bin = [&](const std::vector<Vector>& v, OutputMergeTransformation t) { return *fold_outputs(binary_cells(v), t, std::nullopt, nullptr); };
+  auto bin = [&](const std::vector<Vector>& v, OutputMergeTransformation t) { return *binary_fold(v, t, std::nullopt); };
   assert(bin({{0.5, 0.49999, 0, 1}}, OutputMergeTransformation::Join) == Vector({1, 0, 0, 1}));
   assert(bin({{0.5, 0, 0, 0}, {0, 1, 0, 0}}, OutputMergeTransformation::Join) == Vector({1, 1, 0, 0}));
   assert(bin({{0.3, 0.5, 0, 0}}, OutputMergeTransformation::Or) == Vector({0, 1, 0, 0}));
   assert(bin({{0.5, 0.4}, {1, 1}}, OutputMergeTransformation::And) == Vector({1, 0}));
-  assert(bin({{std::nan(""), 2}}, OutputMergeTransformation::Join) == Vector({0, 1}));
+  // NaN reads -1, the don't-care, and abstains (owner, 2026-12-14).
+  const double nan = std::nan("");
+  assert(bin({{nan, 2}}, OutputMergeTransformation::Join) == Vector({-1, 1}));
+  assert(bin({{nan}, {1}}, OutputMergeTransformation::And) == Vector({1}));
+  assert(bin({{nan}, {0}}, OutputMergeTransformation::Or) == Vector({0}));
+  assert(bin({{nan}, {nan}}, OutputMergeTransformation::Nor) == Vector({-1}));
   assert(*fold_outputs({{0.5, 0, 0, 0}}, OutputMergeTransformation::Join, std::nullopt, &ifrs) == Vector({0.5, 0, 0, 0}));
 
   auto doc = [](const std::string& read) {

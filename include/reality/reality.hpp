@@ -159,8 +159,14 @@ struct PerceptualMapping {
 // else 1, before any fold, Boolean gates included.
 bool binary_read(const PerceptualMapping& m);
 // Each contribution under the binary read: 0 when x < 0.5, else 1. The
-// comparison is strict, so 0.5 reads 1; NaN reads 0.
+// comparison is strict, so 0.5 reads 1; NaN reads the don't-care -1 (owner,
+// 2026-12-14).
 std::vector<Vector> binary_cells(const std::vector<Vector>& outputs);
+// The fold under the binary read: each cell folded over the contributions that
+// do not read -1 (a don't-care abstains), and -1 where every one abstains.
+std::optional<Vector> binary_fold(const std::vector<Vector>& outputs,
+                                  OutputMergeTransformation t,
+                                  std::optional<int> chainTop);
 // The load's comparator warnings for a machine object: one line per distinct
 // (field, name) that is not one of the four implemented comparators,
 // matchAlgorithm first, then comparatorType names sorted.
