@@ -295,7 +295,7 @@ std::optional<Vector> binary_fold(const std::vector<Vector>& outputs,
       const double x = i < o.size() ? o[i] : 0.0;  // past its end a contribution reads 0
       if (x != -1.0) column.push_back(Vector{x});
     }
-    if (column.empty()) { out.push_back(-1.0); continue; }
+    if (column.empty()) { out.push_back(0.0); continue; }  // -1 is in no alphabet: nothing asserts the cell
     auto folded = fold_outputs(column, t, chainTop, nullptr);
     if (!folded) return std::nullopt;  // a strong fold with no chain top
     out.push_back((*folded)[0]);

@@ -163,7 +163,8 @@ bool binary_read(const PerceptualMapping& m);
 // 2026-12-14).
 std::vector<Vector> binary_cells(const std::vector<Vector>& outputs);
 // The fold under the binary read: each cell folded over the contributions that
-// do not read -1 (a don't-care abstains), and -1 where every one abstains.
+// do not read -1 (a don't-care abstains), and 0 where every one abstains: -1
+// is a reading, never a value, since it is in no output alphabet.
 std::optional<Vector> binary_fold(const std::vector<Vector>& outputs,
                                   OutputMergeTransformation t,
                                   std::optional<int> chainTop);
