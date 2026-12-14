@@ -2,6 +2,7 @@
 #include "reality/http.hpp"
 #include "reality/instance_clock.hpp"
 #include "reality/kline.hpp"
+#include "reality/malloc_arenas.hpp"
 #include "reality/snapshot.hpp"
 #include "reality/participant_clock.hpp"
 #include "reality/reality.hpp"
@@ -3365,6 +3366,8 @@ private:
 } // namespace
 
 int main(int argc, char** argv) {
+  // Before any thread starts: bound glibc's per-thread arenas (#204).
+  if (int arenas = reality::capMallocArenas()) std::cerr << "malloc arenas capped at " << arenas << '\n';
   try {
     int port = argc > 1 ? std::stoi(argv[1]) : 5301;
     std::string machinesDir = argc > 2 ? argv[2] : "../RealityEngine_Machines/machines";
