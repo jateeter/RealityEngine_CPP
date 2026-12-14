@@ -286,6 +286,16 @@ namespace {
 constexpr const char* kProfileSuites = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
 constexpr const char* kProfileGroupsPq = "X25519MLKEM768:X25519:secp384r1";
 constexpr const char* kProfileGroupsFallback = "X25519:secp384r1";
+// Signature schemes, set rather than inherited: the transport profile's asset
+// library entry, kept in the localAssetStorageStack lifecycle
+// (lifecycle/library/transport-profile/signature-algorithms.json; owner,
+// 2026-12-14). OpenSSL's default list grows with its version (ML-DSA, SLH-DSA,
+// brainpool...), and a list over 64 bytes is refused by LibreSSL clients such
+// as macOS curl (RealityEngine_LSP#245). RealityEngine_CI
+// scripts/check-transport-signatures.py fails this constant when it is not the
+// entry's `openssl` string.
+constexpr const char* kProfileSigalgs =
+    "ECDSA+SHA256:ECDSA+SHA384:ECDSA+SHA512:ed25519:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:RSA+SHA256:RSA+SHA384:RSA+SHA512";
 
 std::string openssl_error(const std::string& what) {
   unsigned long code = ERR_get_error();
@@ -301,6 +311,8 @@ std::string apply_profile(SSL_CTX* ctx) {
     throw std::runtime_error(openssl_error("TLS: cannot pin TLS 1.3"));
   if (SSL_CTX_set_ciphersuites(ctx, kProfileSuites) != 1)
     throw std::runtime_error(openssl_error("TLS: cannot set the profile's cipher suites"));
+  if (SSL_CTX_set1_sigalgs_list(ctx, kProfileSigalgs) != 1 || SSL_CTX_set1_client_sigalgs_list(ctx, kProfileSigalgs) != 1)
+    throw std::runtime_error(openssl_error("TLS: cannot set the profile's signature algorithms"));
   if (SSL_CTX_set1_groups_list(ctx, kProfileGroupsPq) == 1) return kProfileGroupsPq;
   ERR_clear_error();
   if (SSL_CTX_set1_groups_list(ctx, kProfileGroupsFallback) != 1)
