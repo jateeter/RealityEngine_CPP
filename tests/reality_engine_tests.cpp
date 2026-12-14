@@ -1386,9 +1386,59 @@ static void verify_dont_care_and_alphabet_fold() {
   assert(*fold_outputs({{0.75}}, OutputMergeTransformation::Join, std::nullopt, &ifrs) == Vector({1.0}));
 }
 
+// FOLD_PLACEMENT.md "How a contribution is read" and SURFACE_SPEC 1.6.0 "The
+// comparator names, and what a load does with any other".
+static void verify_cell_read_and_comparator_names() {
+  const std::vector<double> ifrs{0.0, 0.5, 1.0};
+  auto bin = [&](const std::vector<Vector>& v, OutputMergeTransformation t) { return *fold_outputs(binary_cells(v), t, std::nullopt, nullptr); };
+  assert(bin({{0.5, 0.49999, 0, 1}}, OutputMergeTransformation::Join) == Vector({1, 0, 0, 1}));
+  assert(bin({{0.5, 0, 0, 0}, {0, 1, 0, 0}}, OutputMergeTransformation::Join) == Vector({1, 1, 0, 0}));
+  assert(bin({{0.3, 0.5, 0, 0}}, OutputMergeTransformation::Or) == Vector({0, 1, 0, 0}));
+  assert(bin({{0.5, 0.4}, {1, 1}}, OutputMergeTransformation::And) == Vector({1, 0}));
+  assert(bin({{std::nan(""), 2}}, OutputMergeTransformation::Join) == Vector({0, 1}));
+  assert(*fold_outputs({{0.5, 0, 0, 0}}, OutputMergeTransformation::Join, std::nullopt, &ifrs) == Vector({0.5, 0, 0, 0}));
+
+  auto doc = [](const std::string& read) {
+    return R"({"version": "1.0.0", "machine": {"name": "R", "perceptualMapping": {"input": {"offset": 0, "length": 1}, "output": {"offset": 1, "length": 1})" + read +
+           R"(}, "sequences": [{"id": "s", "events": [{"id": "e", "isInitial": true, "elements": [{"value": 1}], "outputEvents": [{"id": "o", "vector": [0.5]}]}]}]}})";
+  };
+  Machine absent = load_machine_from_json_string(doc(""), "machine-r");
+  assert(!absent.perceptualMapping->outputCellRead && !binary_read(*absent.perceptualMapping));
+  assert(!to_json(*absent.perceptualMapping).object().count("outputCellRead"));
+  Machine binary = load_machine_from_json_string(doc(R"(, "outputCellRead": "binary")"), "machine-r");
+  assert(binary_read(*binary.perceptualMapping));
+  assert(to_json(*binary.perceptualMapping).at("outputCellRead").as_string() == "binary");
+  Machine alphabet = load_machine_from_json_string(doc(R"(, "outputCellRead": "alphabet")"), "machine-r");
+  assert(!binary_read(*alphabet.perceptualMapping));
+  assert(to_json(*alphabet.perceptualMapping).at("outputCellRead").as_string() == "alphabet");
+  for (const std::string bad : {R"("Binary")", R"("round")", "1", "null"}) {
+    bool refused = false;
+    try { load_machine_from_json_string(doc(R"(, "outputCellRead": )" + bad), "machine-r"); }
+    catch (const std::runtime_error&) { refused = true; }
+    assert(refused);
+  }
+
+  assert(comparator_from_declared("exact") == ComparatorType::Gte);
+  assert(comparator_from_declared("fuzzy") == ComparatorType::Gte);
+  assert(comparator_from_declared("Custom") == ComparatorType::Custom);
+  assert(comparator_from_declared("EQUALS") == ComparatorType::Equals);
+  const Json w = json::parse(R"({"name": "W", "matchAlgorithm": "Custom", "sequences": [{"id": "s", "events": [
+    {"id": "a", "isInitial": true, "elements": [{"value": 1, "comparatorType": "exact"}, {"value": 1, "comparatorType": "fuzzy"},
+     {"value": 1, "comparatorType": "exact"}, {"value": 1, "comparatorType": "EQUALS"}]}]}]})");
+  assert(comparator_warnings("W", w) == std::vector<std::string>({
+    "comparator warning: machine W: matchAlgorithm \"Custom\" is not implemented; matched as equals",
+    "comparator warning: machine W: comparatorType \"exact\" is unknown; matched as gte",
+    "comparator warning: machine W: comparatorType \"fuzzy\" is unknown; matched as gte"}));
+  // A machine with an unknown comparator loads (it used to throw), and its
+  // element matches as gte, not as the machine's equals.
+  Machine g = load_machine_from_json_string(R"({"version": "1.0.0", "machine": {"name": "G", "matchAlgorithm": "equals", "sequences": [{"id": "s", "events": [{"id": "a", "isInitial": true, "elements": [{"value": 1, "comparatorType": "fuzzy"}]}]}]}})", "machine-g");
+  assert(g.sequence_map().at("s").all_vectors()[0].match({0.7}).matched);
+}
+
 int main() {
   verify_instance_clock();
   verify_dont_care_and_alphabet_fold();
+  verify_cell_read_and_comparator_names();
   verify_clone_space();
   verify_fold_declared_rule();
   // Minted ids are time-ordered UUIDs (RealityEngine_CI#518, #281): canonical

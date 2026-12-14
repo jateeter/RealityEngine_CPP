@@ -241,6 +241,45 @@ std::string to_string(MatchAlgorithm a) {
   return a == MatchAlgorithm::Equals ? "equals" : "gte";
 }
 
+ComparatorType comparator_from_declared(const std::string& s) {
+  const auto v = lower(s);
+  if (v == "equals" || v == "threshold" || v == "pattern" || v == "custom" || v == "gte") return comparator_from_string(s);
+  return ComparatorType::Gte;
+}
+
+std::vector<std::string> comparator_warnings(const std::string& machineName, const Json& m) {
+  auto reason = [](const std::string& name) -> std::string {
+    const auto v = lower(name);
+    if (v == "gte" || v == "equals" || v == "threshold" || v == "pattern") return "";
+    if (v == "custom") return "is not implemented; matched as equals";
+    return "is unknown; matched as gte";
+  };
+  std::vector<std::string> out;
+  if (m.at("matchAlgorithm").is_string()) {
+    const std::string name = m.at("matchAlgorithm").as_string();
+    const std::string r = reason(name);
+    if (!r.empty()) out.push_back("comparator warning: machine " + machineName + ": matchAlgorithm \"" + name + "\" " + r);
+  }
+  std::set<std::string> names;
+  for (const auto& sj : m.at("sequences").is_array() ? m.at("sequences").array() : Json::Array{})
+    for (const auto& vj : sj.at("events").is_array() ? sj.at("events").array() : Json::Array{})
+      for (const auto& ej : vj.at("elements").is_array() ? vj.at("elements").array() : Json::Array{})
+        if (ej.at("comparatorType").is_string() && !reason(ej.at("comparatorType").as_string()).empty())
+          names.insert(ej.at("comparatorType").as_string());
+  for (const auto& name : names)
+    out.push_back("comparator warning: machine " + machineName + ": comparatorType \"" + name + "\" " + reason(name));
+  return out;
+}
+
+bool binary_read(const PerceptualMapping& m) { return m.outputCellRead && *m.outputCellRead == "binary"; }
+
+std::vector<Vector> binary_cells(const std::vector<Vector>& outputs) {
+  std::vector<Vector> out = outputs;
+  for (auto& v : out)
+    for (auto& x : v) x = x >= 0.5 ? 1.0 : 0.0;
+  return out;
+}
+
 ComparatorType comparator_from_string(const std::string& s) {
   const auto v = lower(s);
   if (v == "equals") return ComparatorType::Equals;
@@ -928,11 +967,12 @@ MachineTransitionResult Machine::process_input(const Vector& input, std::optiona
     std::vector<Vector> values;
     for (const auto& [_, outs] : seqOutputs)
       for (const auto& o : outs) values.push_back(o.vector);
+    const bool binary = perceptualMapping && binary_read(*perceptualMapping);
     if (!values.empty())
-      merged = fold_outputs(values, outputMergeTransformation,
+      merged = fold_outputs(binary ? binary_cells(values) : values, outputMergeTransformation,
                             perceptualMapping ? perceptualMapping->outputAlphabetTop
                                               : std::nullopt,
-                            &outputAlphabet);
+                            binary ? nullptr : &outputAlphabet);
   }
 
   return {input, now_ms(), seqResults, decision.machineOutput,
@@ -1651,8 +1691,9 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
     std::optional<Vector> merged;
     {
       ScopedNs _(detail, phaseTimings.foldNs);
-      merged = fold_outputs(potentialOutputs, transformation, chainTop,
-                            machineIt != machines.end() ? &machineIt->second.outputAlphabet : nullptr);
+      const bool binary = binary_read(result.mapping);
+      merged = fold_outputs(binary ? binary_cells(potentialOutputs) : potentialOutputs, transformation, chainTop,
+                            !binary && machineIt != machines.end() ? &machineIt->second.outputAlphabet : nullptr);
     }
 
     // Named assignment rather than aggregate initialisation: the field order of
@@ -2838,9 +2879,18 @@ Machine load_machine_from_json_string(const std::string& raw,
       int top = static_cast<int>(pm.at("outputAlphabetTop").as_number());
       if (top >= 1) mapping->outputAlphabetTop = top;
     }
+    // A name other than alphabet or binary is a load-time rejection
+    // (docs/FOLD_PLACEMENT.md, "How a contribution is read").
+    if (pm.is_object() && pm.object().count("outputCellRead")) {
+      const Json& read = pm.at("outputCellRead");
+      if (!read.is_string() || (read.as_string() != "alphabet" && read.as_string() != "binary"))
+        throw std::runtime_error(name + ": outputCellRead " + json::stringify(read) + " is not alphabet or binary");
+      mapping->outputCellRead = read.as_string();
+    }
   }
   Machine machine(name, desc, arbiter, mapping, id);
-  if (m.at("matchAlgorithm").is_string()) machine.matchAlgorithm = comparator_from_string(m.at("matchAlgorithm").as_string());
+  if (m.at("matchAlgorithm").is_string()) machine.matchAlgorithm = comparator_from_declared(m.at("matchAlgorithm").as_string());
+  for (const auto& w : comparator_warnings(name, m)) std::cerr << w << "\n";
   machine.outputMergeTransformation = outputMerge;
   if (m.at("metadata").is_object()) machine.metadata = m.at("metadata").object();
   // `mutation-bus` interconnections (SURFACE_SPEC "Re-deployment", #972).
@@ -2872,7 +2922,7 @@ Machine load_machine_from_json_string(const std::string& raw,
         VectorElement e;
         e.value = ej.at("value").as_number();
         e.dontCare = e.value == kDontCareSymbol;
-        if (ej.at("comparatorType").is_string()) e.comparatorType = comparator_from_string(ej.at("comparatorType").as_string());
+        if (ej.at("comparatorType").is_string()) e.comparatorType = comparator_from_declared(ej.at("comparatorType").as_string());
         if (ej.at("threshold").is_number()) e.threshold = ej.at("threshold").as_number();
         elems.push_back(e);
       }
@@ -2949,6 +2999,7 @@ Json to_json(const PerceptualMapping& m) {
   // does not declare a chain top must not grow a field on /api/machines, which
   // is under byte comparison against LSP and Scala.
   if (m.outputAlphabetTop) out["outputAlphabetTop"] = static_cast<double>(*m.outputAlphabetTop);
+  if (m.outputCellRead) out["outputCellRead"] = *m.outputCellRead;
   return out;
 }
 
