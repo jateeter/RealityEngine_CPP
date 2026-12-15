@@ -961,6 +961,12 @@ public:
   void start();
   void stop();
   void reset();
+  // Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md
+  // GET|PUT /api/engine/failsafe, POST /api/engine/failsafe/activate|release).
+  Json failsafe_json() const;
+  std::pair<int, Json> set_failsafe(const Json& body);
+  std::pair<int, Json> activate_failsafe(const std::string& reason);
+  Json release_failsafe();
   std::optional<SimulationStep> step();
   SimulationStep process_immediate(const Vector& vector, std::optional<ComparatorType> overrideType = std::nullopt);
   Json machine_graph_data() const;
@@ -1069,6 +1075,21 @@ private:
   // workflow milestones.  Same semantic as latchedEventBits in the AI
   // PerceptualSpaceRuntime.
   std::set<int> latchedEventBits;
+  struct FailSafeState {
+    std::map<int, double> vector;
+    std::vector<int> triggerCells;
+    bool active = false;
+    std::string reason;
+    std::optional<int> activatedAtStep;
+    bool configured() const { return !vector.empty(); }
+    int max_cell() const { return vector.empty() ? 0 : (vector.rbegin()->first + 1); }
+    void reset_active() {
+      active = false;
+      reason.clear();
+      activatedAtStep.reset();
+    }
+  } failSafe;
+  void apply_failsafe_on_commit(int stepNumber, TrajectoryEntry& osre);
   // Pre-computed edge list — rebuilt whenever machines are added or removed so
   // machine_graph_data() does not recompute an O(n²) overlap check on every request.
   mutable Json::Array cachedEdges;
