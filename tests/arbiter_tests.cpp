@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "reality/arbiter.hpp"
+#include "reality/reality.hpp"
 
 using namespace reality;
 
@@ -158,6 +159,83 @@ int main() {
     check("shard count does not change the resolved values", one == many,
           std::to_string(one.size()) + " cells");
     check("shard count does not change the record count", r1.size() == r2.size());
+  }
+
+  {
+    // GOV-R25 s_safe domain fail-safe vector: config, auto-trigger, OSRE override, release, reset.
+    PerceptualSpaceRuntime rt(32);
+    Json def = rt.failsafe_json();
+    check("failsafe default configured=false", !def.at("configured").as_bool());
+    check("failsafe default asserted=false", !def.at("engineFailSafeVectorAsserted").as_bool());
+
+    auto [stUnconf, _u] = rt.activate_failsafe("manual");
+    check("activate unconfigured returns 409", stUnconf == 409);
+
+    auto [stBad, _b] = rt.set_failsafe(Json::Object{
+        {"failSafeVector", Json::Object{{"bad", 1.0}}}});
+    check("invalid cell key returns 400", stBad == 400);
+
+    // Build a minimal trigger machine: input [1.0] at cell 0 -> outputs [1.0, 1.0] at cells 10..11.
+    const std::string machineRaw = R"({
+      "version": "1.0.0",
+      "machine": {
+        "id": "M_TRIG_FS",
+        "name": "M_TRIG_FS",
+        "arbiterRule": "PASSTHROUGH",
+        "matchAlgorithm": "equals",
+        "outputMergeTransformation": "or",
+        "perceptualMapping": {
+          "input": { "offset": 0, "length": 1 },
+          "output": { "offset": 10, "length": 2 }
+        },
+        "sequences": [{
+          "id": "s1", "name": "s1", "schemaVersion": "1.0",
+          "events": [{
+            "id": "e0", "isInitial": true,
+            "elements": [{ "value": 1.0, "comparatorType": "equals" }],
+            "nextEventIds": [],
+            "outputEvents": [{ "id": "o0", "vector": [1.0, 1.0] }]
+          }]
+        }]
+      }
+    })";
+    rt.add_machine(load_machine_from_json_string(machineRaw));
+
+    auto [stCfg, cfg] = rt.set_failsafe(Json::Object{
+        {"triggerCells", Json::Array{10, 10}},
+        {"failSafeVector", Json::Object{{"11", 0.0}, {"20", 1.0}}}});
+    check("valid PUT returns 200", stCfg == 200 && cfg.at("configured").as_bool());
+    check("triggerCells deduped", cfg.at("triggerCells").array().size() == 1);
+
+    rt.process_immediate(Vector{1.0});
+    Json afterStep = rt.failsafe_json();
+    check("trigger cell auto-activates s_safe",
+          afterStep.at("active").as_bool() &&
+          afterStep.at("reason").as_string() == "trigger-cell:10" &&
+          afterStep.at("activatedAtStep").as_number() == 0.0 &&
+          afterStep.at("engineFailSafeVectorAsserted").as_bool());
+
+    const auto* osre = rt.last_osre();
+    std::map<int, double> osreMap;
+    if (osre) {
+      for (const auto& c : osre->nonZero) osreMap[c.index] = c.value;
+    }
+    check("OSRE preserves cell 10=1.0", osreMap.count(10) && osreMap[10] == 1.0);
+    check("OSRE overrides cell 11 to 0.0 (omitted from nonZero)", !osreMap.count(11));
+    check("OSRE asserts cell 20=1.0", osreMap.count(20) && osreMap[20] == 1.0);
+
+    Json rel = rt.release_failsafe();
+    check("release deactivates and preserves config",
+          rel.at("configured").as_bool() && !rel.at("active").as_bool());
+
+    auto [stAct, act] = rt.activate_failsafe("operator");
+    check("manual activate succeeds with reason",
+          stAct == 200 && act.at("active").as_bool() && act.at("reason").as_string() == "operator");
+
+    rt.reset();
+    Json afterReset = rt.failsafe_json();
+    check("reset clears active and preserves config",
+          afterReset.at("configured").as_bool() && !afterReset.at("active").as_bool());
   }
 
   if (failures == 0) {

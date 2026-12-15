@@ -595,6 +595,45 @@ public:
       if (clearAudit) spaceRuntime.semantic_audit().clear();
       return ok(Json::Object{{"success", true}, {"auditCleared", clearAudit}});
     });
+    // Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md).
+    server.route("GET", "/api/engine/failsafe", [this](const http::Request&) {
+      std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
+      return ok(spaceRuntime.failsafe_json());
+    });
+    server.route("PUT", "/api/engine/failsafe", [this](const http::Request& req) {
+      Json body;
+      try {
+        body = json::parse(req.body);
+      } catch (...) {
+        return http::error_response("Invalid JSON body", 400);
+      }
+      std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
+      auto [status, out] = spaceRuntime.set_failsafe(body);
+      return status == 200 ? ok(out) : http::json_response(json::stringify(out), status);
+    });
+    server.route("POST", "/api/engine/failsafe/activate", [this](const http::Request& req) {
+      std::string reason = "manual";
+      if (!req.body.empty()) {
+        try {
+          Json body = json::parse(req.body);
+          if (body.is_object()) {
+            auto it = body.object().find("reason");
+            if (it != body.object().end() && it->second.is_string() && !it->second.as_string().empty()) {
+              reason = it->second.as_string();
+            }
+          }
+        } catch (...) {
+          return http::error_response("Invalid JSON body", 400);
+        }
+      }
+      std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
+      auto [status, out] = spaceRuntime.activate_failsafe(reason);
+      return status == 200 ? ok(out) : http::json_response(json::stringify(out), status);
+    });
+    server.route("POST", "/api/engine/failsafe/release", [this](const http::Request&) {
+      std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
+      return ok(spaceRuntime.release_failsafe());
+    });
     server.route("GET", "/api/engine/stats", [this](const http::Request&) {
       std::shared_lock<std::shared_mutex> lock(registryMutex);
       return ok(Json::Object{{"stats", stats()}});

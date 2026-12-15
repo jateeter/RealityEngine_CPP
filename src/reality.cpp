@@ -1414,7 +1414,140 @@ void PerceptualSpaceRuntime::reset() {
   // trajectory histories are compared by it (RealityEngine_CI#148).
   immediateStepCount = 0;
   latchedEventBits.clear();
+  failSafe.reset_active();
   for (auto& [_, m] : machines) m.reset();
+}
+
+Json PerceptualSpaceRuntime::failsafe_json() const {
+  Json::Object vecObj;
+  for (const auto& [cell, val] : failSafe.vector) {
+    vecObj[std::to_string(cell)] = val;
+  }
+  Json::Array triggers;
+  for (int tc : failSafe.triggerCells) triggers.push_back(tc);
+  const bool configured = failSafe.configured();
+  Json reasonVal = (failSafe.active && !failSafe.reason.empty()) ? Json(failSafe.reason) : Json(nullptr);
+  Json stepVal = (failSafe.active && failSafe.activatedAtStep) ? Json(*failSafe.activatedAtStep) : Json(nullptr);
+  return Json::Object{
+    {"configured", configured},
+    {"active", failSafe.active},
+    {"reason", std::move(reasonVal)},
+    {"triggerCells", std::move(triggers)},
+    {"failSafeVector", std::move(vecObj)},
+    {"activatedAtStep", std::move(stepVal)},
+    {"engineFailSafeVectorAsserted", failSafe.active && configured},
+  };
+}
+
+std::pair<int, Json> PerceptualSpaceRuntime::set_failsafe(const Json& body) {
+  if (!body.is_object()) {
+    return {400, Json::Object{{"error", "JSON object required"}}};
+  }
+  auto vecIt = body.object().find("failSafeVector");
+  if (vecIt == body.object().end() || !vecIt->second.is_object()) {
+    return {400, Json::Object{{"error", "failSafeVector object is required"}}};
+  }
+  std::map<int, double> parsedVec;
+  for (const auto& [k, v] : vecIt->second.object()) {
+    if (k.empty() || !std::all_of(k.begin(), k.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+      return {400, Json::Object{{"error", "invalid cell index: " + k}}};
+    }
+    int cell = -1;
+    try {
+      size_t idx = 0;
+      long long parsed = std::stoll(k, &idx);
+      if (idx != k.size() || parsed < 0 || parsed > 2147483647LL) {
+        return {400, Json::Object{{"error", "invalid cell index: " + k}}};
+      }
+      cell = static_cast<int>(parsed);
+    } catch (...) {
+      return {400, Json::Object{{"error", "invalid cell index: " + k}}};
+    }
+    if (!v.is_number() || !std::isfinite(v.as_number())) {
+      return {400, Json::Object{{"error", "failSafeVector[" + k + "] must be a finite number"}}};
+    }
+    parsedVec[cell] = v.as_number();
+  }
+  std::set<int> triggerSet;
+  auto trigIt = body.object().find("triggerCells");
+  if (trigIt != body.object().end() && !trigIt->second.is_null()) {
+    if (!trigIt->second.is_array()) {
+      return {400, Json::Object{{"error", "triggerCells must be an array of non-negative integers"}}};
+    }
+    for (const auto& item : trigIt->second.array()) {
+      if (!item.is_number()) {
+        return {400, Json::Object{{"error", "triggerCells entries must be non-negative integers"}}};
+      }
+      const double d = item.as_number();
+      if (!std::isfinite(d) || d < 0.0 || std::floor(d) != d || d > 2147483647.0) {
+        return {400, Json::Object{{"error", "triggerCells entries must be non-negative integers"}}};
+      }
+      triggerSet.insert(static_cast<int>(d));
+    }
+  }
+  failSafe.vector = std::move(parsedVec);
+  failSafe.triggerCells.assign(triggerSet.begin(), triggerSet.end());
+  if (!failSafe.configured()) {
+    failSafe.reset_active();
+  } else {
+    const int need = failSafe.max_cell();
+    if (need > space.dimension()) space.grow_to(need);
+  }
+  return {200, failsafe_json()};
+}
+
+std::pair<int, Json> PerceptualSpaceRuntime::activate_failsafe(const std::string& reason) {
+  if (!failSafe.configured()) {
+    return {409, Json::Object{{"error", "failSafeVector is not configured"}}};
+  }
+  failSafe.active = true;
+  failSafe.reason = reason.empty() ? "manual" : reason;
+  failSafe.activatedAtStep = immediateStepCount;
+  const int need = failSafe.max_cell();
+  if (need > space.dimension()) space.grow_to(need);
+  for (const auto& [cell, val] : failSafe.vector) {
+    space.set_cell(cell, val);
+  }
+  return {200, failsafe_json()};
+}
+
+Json PerceptualSpaceRuntime::release_failsafe() {
+  failSafe.reset_active();
+  return failsafe_json();
+}
+
+void PerceptualSpaceRuntime::apply_failsafe_on_commit(int stepNumber, TrajectoryEntry& osre) {
+  if (!failSafe.configured()) return;
+  std::map<int, double> osreMap;
+  for (const auto& tc : osre.nonZero) {
+    osreMap[tc.index] = tc.value;
+  }
+  if (!failSafe.active && !failSafe.triggerCells.empty()) {
+    for (int tc : failSafe.triggerCells) {
+      auto it = osreMap.find(tc);
+      if (it != osreMap.end() && it->second > 0.0) {
+        failSafe.active = true;
+        failSafe.reason = "trigger-cell:" + std::to_string(tc);
+        failSafe.activatedAtStep = stepNumber;
+        break;
+      }
+    }
+  }
+  if (!failSafe.active) return;
+  const int need = failSafe.max_cell();
+  if (need > space.dimension()) space.grow_to(need);
+  for (const auto& [cell, val] : failSafe.vector) {
+    space.set_cell(cell, val);
+    if (val != 0.0) {
+      osreMap[cell] = val;
+    } else {
+      osreMap.erase(cell);
+    }
+  }
+  osre.nonZero.clear();
+  for (const auto& [cell, val] : osreMap) {
+    if (val != 0.0) osre.nonZero.push_back({cell, val});
+  }
 }
 std::optional<SimulationStep> PerceptualSpaceRuntime::step() {
   if (!configured) throw std::runtime_error("Simulation not configured");
@@ -2018,6 +2151,7 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
       space.set_cell(cell, value);
       if (value != 0.0) osre.nonZero.push_back({cell, value});
     }
+    apply_failsafe_on_commit(stepNumber, osre);
     osre.length = space.dimension();
     std::sort(osre.nonZero.begin(), osre.nonZero.end(),
               [](const TrajectoryCell& a, const TrajectoryCell& b) { return a.index < b.index; });
