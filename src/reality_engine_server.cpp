@@ -374,7 +374,11 @@ public:
       // The K-line store's budget warnings, when there are any (SURFACE_SPEC
       // "The K-line store"): an unexported population is kept, never dropped,
       // and the engine says so here. The store still writes, so status stays.
-      Json::Object body{{"status", "healthy"}};
+      Json::Object body{
+        {"status", "healthy"},
+        {"timestamp", static_cast<double>(now_ms())},
+        {"version", "1.0.0"}
+      };
       if (klines) {
         Json::Array w;
         for (const auto& s : klines->health_warnings()) w.emplace_back(s);
