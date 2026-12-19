@@ -587,7 +587,11 @@ public:
     });
     server.route("GET", "/api/health", [this](const http::Request&) {
       // The ISRE composition store's budget warnings, when there are any.
-      Json::Object body{{"status", "healthy"}};
+      Json::Object body{
+        {"status", "healthy"},
+        {"timestamp", static_cast<double>(now_ms())},
+        {"version", "1.0.0"}
+      };
       if (isreRecorder) {
         Json::Array w;
         for (const auto& s : isreRecorder->health_warnings()) w.emplace_back(s);
