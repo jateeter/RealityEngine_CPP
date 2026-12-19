@@ -782,8 +782,19 @@ public:
     });
     server.route("PATCH", "/api/runtime/options", [this](const http::Request& req) {
       auto body = parse_body(req);
+      // Validate historyLimit before mutating any option so a refused PATCH
+      // changes nothing, matching PUT /api/engine/config/historyLimit (#206).
+      if (body.is_object() && body.object().count("historyLimit")) {
+        const Json& v = body.at("historyLimit");
+        if (!v.is_number() || !std::isfinite(v.as_number()) || v.as_number() < 0 ||
+            v.as_number() != std::floor(v.as_number())) {
+          return http::error_response("historyLimit requires a non-negative whole-number value", 400);
+        }
+      }
       std::lock_guard<std::mutex> lock(spaceRuntimeMutex);
-      if (body.at("historyLimit").is_number()) spaceRuntime.set_history_limit(static_cast<size_t>(body.at("historyLimit").as_number()));
+      if (body.is_object() && body.object().count("historyLimit")) {
+        spaceRuntime.set_history_limit(static_cast<size_t>(body.at("historyLimit").as_number()));
+      }
       if (body.at("includeMachineResults").is_bool()) includeMachineResultsDefault = body.at("includeMachineResults").as_bool();
       if (body.at("includePerceptualSpace").is_bool()) includePerceptualSpaceDefault = body.at("includePerceptualSpace").as_bool();
       if (body.at("includeActiveRegions").is_bool()) includeActiveRegionsDefault = body.at("includeActiveRegions").as_bool();
@@ -1262,7 +1273,11 @@ public:
       auto it = machines.find(req.pathParams.at("id"));
       if (it == machines.end()) return http::error_response("Machine not found", 404);
       if (cloneSpace.is_clone(it->first)) return clone_refused();
-      Machine updated = it->second;
+      // Copy the runtime's live machine when resident so we do not inherit
+      // transitionsInhibited from the machine registry copy (#181).
+      const Machine* live = spaceRuntime.running_machine(it->first);
+      Machine updated = live ? *live : it->second;
+      updated.transitionsInhibited = false;
       if (body.at("name").is_string()) updated.name = body.at("name").as_string();
       if (body.at("description").is_string()) updated.description = body.at("description").as_string();
       if (body.at("metadata").is_object()) {
@@ -1448,7 +1463,8 @@ public:
       // Resolved against the mapping of the machine that will be driven, so the
       // slice and the transition cannot be taken from two different copies.
       const Machine* running = spaceRuntime.running_machine(id);
-      const Vector resolved = perception.resolve_input_event_vector_for_machine(
+      PerceptionMapper resolver(std::max(spaceRuntime.dimension(), static_cast<int>(universal.size())));
+      const Vector resolved = resolver.resolve_input_event_vector_for_machine(
           universal, running ? *running : it->second);
       if (auto result = spaceRuntime.process_machine(id, resolved)) return ok(to_json(*result));
       return ok(to_json(it->second.process_input(resolved)));
@@ -1458,7 +1474,9 @@ public:
       auto universal = json::to_numbers(body.at("universalInputSpace"));
       std::unique_lock<std::shared_mutex> registryLock(registryMutex);
       std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
-      PerceptionMapper resolver(dimension);
+      // Resolve against the grown perceptual space width rather than the launch
+      // seed so short vectors read 0 past their end instead of failing 500 (#205).
+      PerceptionMapper resolver(std::max(spaceRuntime.dimension(), static_cast<int>(universal.size())));
       // Resolved against the runtime's machines — the set that runs — so a
       // machine present in the machine registry and absent from the runtime is
       // not handed a slice it can do nothing with. Those still answer, below,
@@ -1934,9 +1952,13 @@ public:
       return ok(Json::Object{{"success", true}});
     });
     server.route("POST", "/api/perception/diagnostic", [this](const http::Request& req) {
+      auto universal = json::to_numbers(parse_body(req).at("universalInputSpace"));
       std::shared_lock<std::shared_mutex> lock(registryMutex);
-      PerceptionMapper resolver(dimension);
-      return ok(resolver.diagnostic_mapping(json::to_numbers(parse_body(req).at("universalInputSpace")), machines));
+      std::lock_guard<std::mutex> spaceRuntimeLock(spaceRuntimeMutex);
+      // Resolve against the grown perceptual space width so short vectors read
+      // 0 past their end instead of throwing out_of_range (#205).
+      PerceptionMapper resolver(std::max(spaceRuntime.dimension(), static_cast<int>(universal.size())));
+      return ok(resolver.diagnostic_mapping(universal, machines));
     });
     server.route("GET", "/api/demo/multi-step", [this](const http::Request&) {
       return demo_machine_response("Multi-Step State Machine", "MultiStep.json", "Multi-Step State Machine");

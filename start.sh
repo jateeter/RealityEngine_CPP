@@ -125,14 +125,30 @@ for arg in "$@"; do
   esac
 done
 
+pid_is_engine() {
+  local pid="$1"
+  local expected_bin="$2"
+  local cmd
+  cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  [ -n "$cmd" ] || return 1
+  case "$cmd" in
+    *"$expected_bin"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 check_port_free() {
   local port="$1"
   local pid_file="$2"
+  local expected_bin="${3:-}"
   if [ -f "$pid_file" ]; then
     local pid
     pid="$(cat "$pid_file" 2>/dev/null || true)"
     if [ -n "$pid" ] && ps -p "$pid" >/dev/null 2>&1; then
-      die "Service already running from $pid_file (PID $pid). Use ./stop.sh first."
+      if [ -z "$expected_bin" ] || pid_is_engine "$pid" "$expected_bin"; then
+        die "Service already running from $pid_file (PID $pid). Use ./stop.sh first."
+      fi
+      warn "Removing stale PID file $pid_file (PID $pid now belongs to an unrelated process)"
     fi
     rm -f "$pid_file"
   fi
@@ -280,8 +296,8 @@ PY
   rm -f /tmp/re_cpp_qdrant_collections.json
 fi
 
-check_port_free "$REALITY_ENGINE_PORT" "$RE_PID_FILE"
-check_port_free "$PERCEPTION_ENGINE_PORT" "$PE_PID_FILE"
+check_port_free "$REALITY_ENGINE_PORT" "$RE_PID_FILE" "reality_engine_server"
+check_port_free "$PERCEPTION_ENGINE_PORT" "$PE_PID_FILE" "perception_engine_server"
 
 export QDRANT_URL QDRANT_GRPC_URL QDRANT_STORAGE_DIR QDRANT_LOCALAI_COLLECTION QDRANT_REALITY_COLLECTION
 export LOCAL_AI_API_URL LOCAL_AI_MACHINES_DIR LOCAL_AI_BOOTSTRAP

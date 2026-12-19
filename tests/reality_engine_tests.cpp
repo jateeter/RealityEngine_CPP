@@ -2172,6 +2172,40 @@ int main() {
     verify_refusal_still_fires_the_event_bus();
   }
 
+  {
+    // #182: non-object `machine` field or non-object root must be refused instead
+    // of silently constructing an "unnamed" machine.
+    bool threwNonObjectMachine = false;
+    try {
+      (void)load_machine_from_json_string(R"({"version":"1.0.0","machine":7})", "machine-x");
+    } catch (const std::exception&) {
+      threwNonObjectMachine = true;
+    }
+    assert(threwNonObjectMachine);
+
+    bool threwNonObjectRoot = false;
+    try {
+      (void)load_machine_from_json_string("42", "machine-y");
+    } catch (const std::exception&) {
+      threwNonObjectRoot = true;
+    }
+    assert(threwNonObjectRoot);
+
+    // #205: PerceptionMapper constructed with the grown runtime dimension must
+    // resolve short/empty universal vectors without throwing out_of_range.
+    PerceptualSpaceRuntime grown(32);
+    Machine far = make_rs_like_machine();
+    far.id = "machine-far";
+    far.perceptualMapping = PerceptualMapping{RegionMapping{100, 2}, RegionMapping{104, 1}};
+    grown.add_machine(far);
+    assert(grown.dimension() >= 105);
+    std::map<std::string, Machine> reg{{far.id, far}};
+    PerceptionMapper resolver(grown.dimension());
+    Json diag = resolver.diagnostic_mapping(Vector{}, reg);
+    assert(diag.at("universalSpace").at("dimension").as_number() >= 105);
+    assert(diag.at("machineMappings").array().size() == 1);
+  }
+
   std::cout << "RealityEngine_CPP smoke tests passed\n";
   return 0;
 }

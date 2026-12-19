@@ -211,6 +211,29 @@ void test_parse_finite_number() {
     EXPECT(!http::parse_finite_number(bad), std::string("refused: '") + bad + "'");
 }
 
+void test_query_percent_decoding(int port) {
+  int fd = connect_to(port);
+  EXPECT(fd >= 0, "query decode: connect");
+  if (fd < 0) return;
+  const char* req =
+      "GET /echo-query?values=1%2C0%2C0%2C0&sequenceId=bsx%2D118%2Dverify&note=hello+world HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Connection: close\r\n\r\n";
+  ::send(fd, req, std::strlen(req), 0);
+  std::string reply;
+  char buf[2048];
+  while (true) {
+    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0) break;
+    reply.append(buf, static_cast<size_t>(n));
+  }
+  ::close(fd);
+  EXPECT(reply.find("200 OK") != std::string::npos, "query decode: 200 OK");
+  EXPECT(reply.find("\"values\":\"1,0,0,0\"") != std::string::npos, "query decode: %2C decoded to comma");
+  EXPECT(reply.find("\"sequenceId\":\"bsx-118-verify\"") != std::string::npos, "query decode: %2D decoded to hyphen");
+  EXPECT(reply.find("\"note\":\"hello world\"") != std::string::npos, "query decode: + decoded to space");
+}
+
 int main() {
   test_parse_finite_number();
   ::setenv("HTTP_SESSION_TIMEOUT_MS", std::to_string(kSessionTimeoutMs).c_str(), 1);
@@ -237,6 +260,12 @@ int main() {
     }
   });
 
+  server->route("GET", "/echo-query", [](const http::Request& req) {
+    reality::json::Value::Object obj;
+    for (const auto& [k, v] : req.queryParams) obj[k] = v;
+    return http::json_response(reality::json::stringify(obj), 200);
+  });
+
   const int port = free_port();
   std::thread([server, port]() { server->listen(port); }).detach();
 
@@ -244,6 +273,7 @@ int main() {
   test_sse_closed_peer_is_released(port, sseHub);
   test_websocket_outlives_the_session_deadline(port, wsHub);
   test_invalid_json_body_is_400(port);
+  test_query_percent_decoding(port);
 
   if (failures) {
     std::cerr << failures << " http session test(s) failed\n";

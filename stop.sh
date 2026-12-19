@@ -25,9 +25,22 @@ for _arg in "$@"; do
 done
 _INST="${INSTANCE_ID:+-${INSTANCE_ID}}"
 
+pid_is_engine() {
+  local pid="$1"
+  local expected_bin="$2"
+  local cmd
+  cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  [ -n "$cmd" ] || return 1
+  case "$cmd" in
+    *"$expected_bin"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 stop_pid_file() {
   local label="$1"
   local pid_file="$2"
+  local expected_bin="${3:-}"
 
   if [ ! -f "$pid_file" ]; then
     info "$label is not running (no $(basename "$pid_file"))"
@@ -45,6 +58,12 @@ stop_pid_file() {
   if ! ps -p "$pid" >/dev/null 2>&1; then
     rm -f "$pid_file"
     info "$label was not running; removed stale PID file"
+    return 0
+  fi
+
+  if [ -n "$expected_bin" ] && ! pid_is_engine "$pid" "$expected_bin"; then
+    rm -f "$pid_file"
+    warn "$label PID file pointed to unrelated PID $pid; removed stale PID file without signaling"
     return 0
   fi
 
@@ -72,8 +91,8 @@ echo "=================================================="
 echo ""
 
 # Stop the pusher first so it cannot send work into a shutting-down Reality Engine.
-stop_pid_file "Perception Engine" "$RUN_DIR/perception_engine${_INST}.pid"
-stop_pid_file "Reality Engine"    "$RUN_DIR/reality_engine${_INST}.pid"
+stop_pid_file "Perception Engine" "$RUN_DIR/perception_engine${_INST}.pid" "perception_engine_server"
+stop_pid_file "Reality Engine"    "$RUN_DIR/reality_engine${_INST}.pid" "reality_engine_server"
 
 # The ports this repo's engines listen on, resolved the same way start.sh
 # resolves them so an override reaches both.
