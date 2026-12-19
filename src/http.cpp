@@ -115,6 +115,35 @@ bool Server::match_sse(Request& req, std::shared_ptr<SseHub>& hub) const {
   return false;
 }
 
+static int hex_value(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+  if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+  return -1;
+}
+
+static std::string url_decode_query(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '+') {
+      out.push_back(' ');
+    } else if (s[i] == '%' && i + 2 < s.size()) {
+      int hi = hex_value(s[i + 1]);
+      int lo = hex_value(s[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+      } else {
+        out.push_back(s[i]);
+      }
+    } else {
+      out.push_back(s[i]);
+    }
+  }
+  return out;
+}
+
 static Request to_request(const beast_http::request<beast_http::string_body>& in) {
   Request req;
   req.method = std::string(in.method_string());
@@ -150,7 +179,8 @@ static Request to_request(const beast_http::request<beast_http::string_body>& in
       std::string part = query.substr(start, end == std::string::npos ? std::string::npos : end - start);
       if (!part.empty()) {
         size_t eq = part.find('=');
-        req.queryParams[part.substr(0, eq)] = eq == std::string::npos ? "" : part.substr(eq + 1);
+        req.queryParams[url_decode_query(part.substr(0, eq))] =
+            eq == std::string::npos ? "" : url_decode_query(part.substr(eq + 1));
       }
       if (end == std::string::npos) break;
       start = end + 1;

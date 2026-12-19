@@ -2961,6 +2961,10 @@ Machine load_machine_from_json_string(const std::string& raw,
                                       std::optional<std::string> overrideId,
                                       const LoadOptions& opts) {
   Json root = json::parse(raw);
+  if (!root.is_object())
+    throw std::runtime_error("Machine JSON document must be a JSON object");
+  if (root.object().count("machine") && !root.at("machine").is_object())
+    throw std::runtime_error("Field 'machine' must be a JSON object");
 
   // Two accepted shapes, disambiguated by an object-valued `machine` key:
   //
