@@ -1219,4 +1219,61 @@ print(f"  export of {probe['name']!r} reports its running state")
 EXPORT_LIVE_PY
 echo "RealityEngine_CPP export live-state e2e test passed"
 
+# PE POST /api/reset with optional clearAudit (SURFACE_SPEC.md; RealityEngine_CI#1025).
+python3 - "$PE_URL" <<'PE_RESET_CLEAR_AUDIT_PY'
+import json, sys, urllib.error, urllib.request
+
+base = sys.argv[1]
+
+
+def call(path, body=None, allow_status=(200,)):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        base + path,
+        method="POST" if body is not None or path.startswith("/api/reset") else "GET",
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code in allow_status:
+            return e.code, json.loads(e.read().decode("utf-8") or "{}")
+        raise
+
+
+# Ensure both ledgers hold at least one record (refused localAI invoke always records).
+call("/api/integrations/localai/invoke", {"endpoint": "/v1/models", "method": "GET"}, allow_status=(403,))
+_, disp_before = call("/api/dispatch/ledger")
+_, loc_before = call("/api/integrations/localai/ledger")
+if not disp_before.get("records") or not loc_before.get("records"):
+    raise SystemExit(f"expected populated ledgers before reset: disp={len(disp_before.get('records', []))} loc={len(loc_before.get('records', []))}")
+
+# Plain reset preserves both ledgers and reports auditCleared=false.
+_, plain = call("/api/reset", {})
+if plain.get("success") is not True or plain.get("auditCleared") is not False:
+    raise SystemExit(f"plain PE reset returned {plain!r}")
+_, disp_plain = call("/api/dispatch/ledger")
+_, loc_plain = call("/api/integrations/localai/ledger")
+if len(disp_plain.get("records", [])) != len(disp_before["records"]) or len(loc_plain.get("records", [])) != len(loc_before["records"]):
+    raise SystemExit("plain PE reset cleared ledgers unexpectedly")
+
+# Query clearAudit=true empties both ledgers and reports auditCleared=true.
+_, cleared = call("/api/reset?clearAudit=true")
+if cleared.get("success") is not True or cleared.get("auditCleared") is not True:
+    raise SystemExit(f"clearAudit query PE reset returned {cleared!r}")
+if call("/api/dispatch/ledger")[1].get("records") or call("/api/integrations/localai/ledger")[1].get("records"):
+    raise SystemExit("clearAudit query PE reset left ledger records behind")
+
+# JSON body {"clearAudit": true} clears as well.
+call("/api/integrations/localai/invoke", {"endpoint": "/v1/models", "method": "GET"}, allow_status=(403,))
+_, body_cleared = call("/api/reset", {"clearAudit": True})
+if body_cleared.get("auditCleared") is not True:
+    raise SystemExit(f"clearAudit body PE reset returned {body_cleared!r}")
+if call("/api/integrations/localai/ledger")[1].get("records"):
+    raise SystemExit("clearAudit body PE reset left localAI ledger records behind")
+print("  PE POST /api/reset clearAudit verified (query + body)")
+PE_RESET_CLEAR_AUDIT_PY
+
 echo "RealityEngine_CPP service e2e tests passed"
