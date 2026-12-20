@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "purpose": "R1 ratchet for C++ RE corpus conformance (RealityEngine_CPP#247). Any unexpected failure or stale entry fails R1.",
+  "entries": {}
+}
