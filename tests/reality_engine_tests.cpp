@@ -1341,6 +1341,108 @@ static void verify_clone_space() {
 }
 
 
+// The transition rule (RealityEngine_CI#1028, MACHINE_CONCEPT §1; owner,
+// 2026-12-20). Each CES is a regular expression and the Active attribute is a
+// parse of it: initial events are always Active, so a word may start at any
+// step, and a final event presents at step t exactly when the run of ISREs
+// ending at t is a word. A matched event keeps nothing; the next Active set is
+// the initial events plus every follower of every matched event, its own
+// self-loop included. Letters are two-cell vectors under equals:
+// a = (1, 0), b = (0, 1), c = (1, 1).
+namespace rule {
+struct Ev { std::string id; char letter; bool initial, final; std::vector<std::string> next; };
+Vector letter(char l) { return l == 'a' ? Vector{1, 0} : l == 'b' ? Vector{0, 1} : Vector{1, 1}; }
+Machine machine(const std::vector<Ev>& events) {
+  std::string evs;
+  for (const auto& e : events) {
+    const Vector l = letter(e.letter);
+    std::string next;
+    for (const auto& n : e.next) next += (next.empty() ? "\"" : ",\"") + n + "\"";
+    evs += std::string(evs.empty() ? "" : ",") + "{\"id\":\"" + e.id + "\",\"isInitial\":" + (e.initial ? "true" : "false") +
+           ",\"elements\":[{\"value\":" + (l[0] > 0 ? "1" : "0") + "},{\"value\":" + (l[1] > 0 ? "1" : "0") + "}]" +
+           ",\"nextEventIds\":[" + next + "]" +
+           (e.final ? ",\"outputEvents\":[{\"id\":\"" + e.id + "-out\",\"vector\":[1]}]" : "") + "}";
+  }
+  return load_machine_from_json_string(
+      R"({"version": "1.0.0", "machine": {"name": "Rule", "matchAlgorithm": "equals", "arbiterRule": "passthrough",
+          "perceptualMapping": {"input": {"offset": 0, "length": 2}, "output": {"offset": 2, "length": 1}},
+          "sequences": [{"id": "s", "events": [)" + evs + "]}]}}",
+      "machine-rule");
+}
+std::vector<int> presentations(const std::vector<Ev>& events, const std::string& series) {
+  Machine m = machine(events);
+  std::vector<int> got;
+  for (size_t i = 0; i < series.size(); ++i) {
+    auto r = m.process_input(letter(series[i]));
+    if (!r.sequenceResults.at("s").assertedOutputs.empty()) got.push_back(static_cast<int>(i) + 1);
+  }
+  return got;
+}
+}  // namespace rule
+
+static void verify_transition_rule_is_the_parse_of_the_expression() {
+  using rule::Ev;
+  // c*(a+b)*c: words c, cc, cac, cbc, caac, ...; a lone c is a word, so the
+  // final c is initial as well.
+  const std::vector<Ev> cStarABStarC{{"e1", 'c', true, false, {"e1", "e2", "e3", "e4"}},
+                                     {"e2", 'a', false, false, {"e2", "e3", "e4"}},
+                                     {"e3", 'b', false, false, {"e2", "e3", "e4"}},
+                                     {"e4", 'c', true, true, {}}};
+  const std::vector<Ev> cABc{{"e1", 'c', true, false, {"e2", "e3"}},
+                             {"e2", 'a', false, false, {"e4"}},
+                             {"e3", 'b', false, false, {"e4"}},
+                             {"e4", 'c', false, true, {}}};
+  const std::vector<Ev> ccc{{"e1", 'c', true, false, {"e2"}}, {"e2", 'c', false, false, {"e3"}}, {"e3", 'c', false, true, {}}};
+  const std::vector<Ev> cStar{{"e1", 'c', true, true, {"e1"}}};
+  const std::vector<Ev> abPlus{{"a", 'a', true, false, {"b"}}, {"b", 'b', false, true, {"b"}}};
+  // (a+b)+c: the RealityEngine_CI#1028 probe CES (written there as (a+b)*c).
+  const std::vector<Ev> abPlusC{{"a", 'a', true, false, {"a", "b", "c"}},
+                                {"b", 'b', true, false, {"a", "b", "c"}},
+                                {"c", 'c', false, true, {}}};
+  struct Case { const char* name; const std::vector<Ev>* ces; const char* series; std::vector<int> want; };
+  const std::vector<Case> cases{
+      {"c*(a+b)*c <c>", &cStarABStarC, "c", {1}},
+      {"c*(a+b)*c <c,c,c>", &cStarABStarC, "ccc", {1, 2, 3}},
+      {"c*(a+b)*c <c,a,c>", &cStarABStarC, "cac", {1, 3}},
+      {"c*(a+b)*c <c,a,b,c>", &cStarABStarC, "cabc", {1, 4}},
+      {"c*(a+b)*c <a,c>", &cStarABStarC, "ac", {2}},
+      {"c(a+b)c <c,c,c>", &cABc, "ccc", {}},
+      {"c(a+b)c <c,a,c>", &cABc, "cac", {3}},
+      {"c(a+b)c <c,b,c>", &cABc, "cbc", {3}},
+      {"ccc <c,c>", &ccc, "cc", {}},
+      {"ccc <c,c,c>", &ccc, "ccc", {3}},
+      {"ccc <c,c,a,c>", &ccc, "ccac", {}},
+      {"c* <c>", &cStar, "c", {1}},
+      {"c* <c,c,c>", &cStar, "ccc", {1, 2, 3}},
+      {"ab+ <a,b,b>", &abPlus, "abb", {2, 3}},
+      {"ab+ <a,b,a,b>", &abPlus, "abab", {2, 4}},
+      {"(a+b)+c <a,c,c>", &abPlusC, "acc", {2}},
+      {"(a+b)+c <a,c,a,c>", &abPlusC, "acac", {2, 4}},
+  };
+  for (const auto& c : cases) {
+    const auto got = rule::presentations(*c.ces, c.series);
+    if (got != c.want) {
+      std::cerr << "transition rule: " << c.name << ": presented at";
+      for (int g : got) std::cerr << " " << g;
+      std::cerr << "\n";
+    }
+    assert(got == c.want);
+  }
+  // A matched final event is inactive at the next step unless a matched event
+  // passed it Active; a matched non-initial event without followers likewise;
+  // a final event that does not match presents nothing and passes nothing on.
+  Machine m = rule::machine({{"a", 'a', true, false, {"b", "d"}}, {"b", 'b', false, true, {}}, {"d", 'b', false, false, {}}});
+  m.process_input(rule::letter('a'));
+  auto r = m.process_input(rule::letter('b'));
+  assert((r.sequenceResults.at("s").matchedVectors == std::vector<std::string>{"b", "d"}));
+  r = m.process_input(rule::letter('b'));
+  assert(r.sequenceResults.at("s").matchedVectors.empty());
+  m.process_input(rule::letter('a'));
+  r = m.process_input(rule::letter('c'));
+  assert(r.sequenceResults.at("s").assertedOutputs.empty() && r.sequenceResults.at("s").activatedVectors.empty());
+  std::cout << "  ✓ the transition rule is the parse of the expression (#248)\n";
+}
+
 // SURFACE_SPEC "A machine's alphabets" (RealityEngine_CI#1029): {"value": -1}
 // accepts every input cell before any comparator; misuse is refused like a
 // machine that is not disjoint. FOLD_PLACEMENT.md: a chain fold reads each
@@ -1443,6 +1545,7 @@ static void verify_cell_read_and_comparator_names() {
 int main() {
   verify_instance_clock();
   verify_dont_care_and_alphabet_fold();
+  verify_transition_rule_is_the_parse_of_the_expression();
   verify_cell_read_and_comparator_names();
   verify_clone_space();
   verify_fold_declared_rule();

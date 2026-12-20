@@ -723,9 +723,11 @@ RealityEvent::Transition RealityEvent::transition(const Vector& input, std::opti
   std::vector<OutputVector> stamped = outputVectors;
   for (auto& o : stamped) o.provenance = chain;
 
-  bool isFinal = !outputVectors.empty();
-  bool isTransitional = !isInitial && !isFinal;
-  if (isTransitional && !nextVectorIds.empty()) clear_active();
+  // A matched event keeps nothing, final or not: the next Active set is the
+  // initial events plus every follower of every matched event, its own
+  // self-loop included (RealityEngine_CI#1028, MACHINE_CONCEPT §1). The
+  // sequence re-activates followers after every active event was tried.
+  clear_active();
   return {true, nextVectorIds, std::move(stamped), mr, std::move(chain)};
 }
 
