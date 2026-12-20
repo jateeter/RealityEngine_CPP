@@ -234,11 +234,101 @@ void test_query_percent_decoding(int port) {
   EXPECT(reply.find("\"note\":\"hello world\"") != std::string::npos, "query decode: + decoded to space");
 }
 
+void test_hub_has_subscribers(int port,
+                              const std::shared_ptr<http::Server::SseHub>& sseHub,
+                              const std::shared_ptr<http::Server::WebSocketHub>& wsHub) {
+  EXPECT(!sseHub->has_subscribers(), "sse: no subscribers initially");
+  EXPECT(!wsHub->has_subscribers(), "ws: no subscribers initially");
+
+  int sseFd = connect_to(port);
+  EXPECT(sseFd >= 0, "has_subscribers sse: connect");
+  if (sseFd >= 0) {
+    send_all(sseFd, "GET /stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n");
+    std::string got;
+    read_for(sseFd, 150ms, got);
+    EXPECT(sseHub->has_subscribers(), "sse: has_subscribers true while connected");
+    EXPECT(!wsHub->has_subscribers(), "ws: still false when only SSE connected");
+    sseHub->broadcast("{\"type\":\"state-update\",\"ok\":true}");
+    std::string ev;
+    read_for(sseFd, 200ms, ev);
+    EXPECT(ev.find("data: {\"type\":\"state-update\",\"ok\":true}") != std::string::npos,
+           "sse: subscriber still receives broadcast");
+    ::close(sseFd);
+    // Wait for heartbeat/write failure to drop the dead session.
+    auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (sseHub->has_subscribers() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(50ms);
+    }
+    EXPECT(!sseHub->has_subscribers(), "sse: has_subscribers returns false after disconnect");
+  }
+
+  int wsFd = connect_to(port);
+  EXPECT(wsFd >= 0, "has_subscribers ws: connect");
+  if (wsFd >= 0) {
+    send_all(wsFd,
+      "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    std::string got;
+    read_for(wsFd, 150ms, got);
+    EXPECT(wsHub->has_subscribers(), "ws: has_subscribers true while connected");
+    wsHub->broadcast("{\"type\":\"push-result\",\"ok\":true}");
+    std::string frame;
+    read_for(wsFd, 200ms, frame);
+    EXPECT(frame.find("{\"type\":\"push-result\",\"ok\":true}") != std::string::npos,
+           "ws: subscriber still receives broadcast");
+    ::close(wsFd);
+    auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (wsHub->has_subscribers() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(50ms);
+    }
+    EXPECT(!wsHub->has_subscribers(), "ws: has_subscribers returns false after disconnect");
+  }
+}
+
+void test_idempotency_cache_byte_budget(int port) {
+  auto post_with_key = [port](const std::string& key) -> std::string {
+    int fd = connect_to(port);
+    if (fd < 0) return "";
+    std::string req =
+        "POST /idem HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n"
+        "Idempotency-Key: " + key + "\r\nConnection: close\r\n\r\n{}";
+    send_all(fd, req);
+    std::string reply;
+    char buf[2048];
+    while (true) {
+      ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      reply.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return reply;
+  };
+
+  // Each /idem reply is ~120 bytes; with HTTP_IDEMPOTENCY_CACHE_MAX_BYTES=300
+  // at most 2 entries fit at once.
+  const std::string first = post_with_key("k1");
+  const std::string replay = post_with_key("k1");
+  EXPECT(first.find("\"seq\":1") != std::string::npos, "idem: first call executes (seq 1)");
+  EXPECT(replay.find("\"seq\":1") != std::string::npos, "idem: retry replays cached reply (seq 1)");
+
+  const std::string second = post_with_key("k2");
+  const std::string third = post_with_key("k3");
+  EXPECT(second.find("\"seq\":2") != std::string::npos, "idem: k2 executes (seq 2)");
+  EXPECT(third.find("\"seq\":3") != std::string::npos, "idem: k3 executes (seq 3)");
+
+  // k3 is newest and remains cached; k1 was evicted by the byte budget.
+  const std::string thirdReplay = post_with_key("k3");
+  EXPECT(thirdReplay.find("\"seq\":3") != std::string::npos, "idem: newest key k3 still cached");
+  const std::string firstEvicted = post_with_key("k1");
+  EXPECT(firstEvicted.find("\"seq\":4") != std::string::npos, "idem: oldest key k1 evicted once byte budget exceeded");
+}
+
 int main() {
   test_parse_finite_number();
   ::setenv("HTTP_SESSION_TIMEOUT_MS", std::to_string(kSessionTimeoutMs).c_str(), 1);
   ::setenv("SSE_HEARTBEAT_MS", std::to_string(kHeartbeatMs).c_str(), 1);
   ::setenv("HTTP_WORKERS", "2", 1);
+  ::setenv("HTTP_IDEMPOTENCY_CACHE_MAX_BYTES", "300", 1);
 
   auto server = std::make_shared<http::Server>();
   auto sseHub = std::make_shared<http::Server::SseHub>();
@@ -266,9 +356,18 @@ int main() {
     return http::json_response(reality::json::stringify(obj), 200);
   });
 
+  int idemSeq = 0;
+  server->route("POST", "/idem", [&idemSeq](const http::Request&) {
+    ++idemSeq;
+    const std::string pad(80, 'x');
+    return http::json_response("{\"seq\":" + std::to_string(idemSeq) + ",\"pad\":\"" + pad + "\"}", 200);
+  });
+
   const int port = free_port();
   std::thread([server, port]() { server->listen(port); }).detach();
 
+  test_hub_has_subscribers(port, sseHub, wsHub);
+  test_idempotency_cache_byte_budget(port);
   test_sse_outlives_the_session_deadline(port, sseHub);
   test_sse_closed_peer_is_released(port, sseHub);
   test_websocket_outlives_the_session_deadline(port, wsHub);
