@@ -436,6 +436,16 @@ int main() {
       CHECK(z.at("chain").as_string() == z.at("id").as_string(), "and roots a new chain");
       CHECK(jcs(z.at("fedBy")) == "[\"" + y.at("id").as_string() + "\"]", "fed by RS2's member");
     }
+    // Two RS2 K-lines assert at step 4: the one from step 2, still sustaining,
+    // and the one from step 3, completing. The feed is the newer, so RS1's member
+    // from step 1 closes fed-back at step 5, and the c at step 6 completes a
+    // feedback K-line that carries it on (RealityEngine_CI#1028).
+    Json x1 = find(recs, "RS1", "fed-back", 1);
+    Json z1 = find_reason(recs, "RS1", "feedback", 6);
+    CHECK(x1.is_object() && num(x1.at("close").at("step")) == 5, "RS1's member from step 1 closes fed-back at step 5");
+    CHECK(x1.is_object() && z1.is_object() && z1.at("outcome").as_string() == "completed" &&
+              z1.at("continues").as_string() == x1.at("id").as_string(),
+          "a feedback K-line opens on RS1 at step 6, completes and carries it on");
   }
 
   std::cout << "self-feed is one member, one run\n";
