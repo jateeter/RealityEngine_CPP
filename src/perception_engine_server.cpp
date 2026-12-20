@@ -1026,14 +1026,47 @@ public:
       std::lock_guard<std::mutex> lock(stateMutex);
       return ok(isreRecorder->list(from, to, static_cast<int>(limit)));
     });
-    server.route("POST", "/api/reset", [this](const http::Request&) {
+    server.route("POST", "/api/reset", [this](const http::Request& req) {
+      // clearAudit — opt-in, default false (SURFACE_SPEC.md "Already-settled
+      // instances", 2026-09-12; RealityEngine_CI#1025). Absent or false, the
+      // dispatch and localAI invocation ledgers survive the reset. True clears
+      // both so a caller (such as a live runtime trace) gets a clean floor.
+      bool clearAudit = false;
+      auto clearQuery = req.queryParams.find("clearAudit");
+      if (clearQuery != req.queryParams.end()) {
+        clearAudit = clearQuery->second == "true" || clearQuery->second == "1";
+      } else if (!req.body.empty()) {
+        try {
+          const Json body = json::parse(req.body);
+          const Json& flag = body.at("clearAudit");
+          if (flag.is_bool()) {
+            clearAudit = flag.as_bool();
+          } else if (flag.is_string()) {
+            const std::string& v = flag.as_string();
+            clearAudit = (v == "true" || v == "1");
+          }
+        } catch (...) {
+          // Malformed body or missing key does not refuse reset; clearAudit keeps default false.
+        }
+      }
       {
         std::lock_guard<std::mutex> lock(stateMutex);
         engine.reset();
         lastPush = Json(nullptr);
       }
+      if (clearAudit) {
+        {
+          std::lock_guard<std::mutex> lock(dispatchMutex);
+          dispatchRecords.clear();
+          dispatchRecordOrder.clear();
+        }
+        {
+          std::lock_guard<std::mutex> lock(localAIInvocationMutex);
+          localAIInvocations.clear();
+        }
+      }
       broadcast_state();
-      return ok(Json::Object{{"success", true}});
+      return ok(Json::Object{{"success", true}, {"auditCleared", clearAudit}});
     });
     // Declaration is not read-triggered (RealityEngine_CPP#40,
     // RealityEngine_CI#163 point 2a). This route used to run
