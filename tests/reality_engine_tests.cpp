@@ -2206,6 +2206,45 @@ int main() {
     assert(diag.at("machineMappings").array().size() == 1);
   }
 
+  {
+    // #235: single-buffer JSON serializer keeps exact ECMA-262 Number::toString
+    // parity (CI#91), fast-path integers, escaping, and stringify_into semantics.
+    assert(json::format_double(0.0) == "0");
+    assert(json::format_double(-0.0) == "0");
+    assert(json::format_double(1.0) == "1");
+    assert(json::format_double(-1.0) == "-1");
+    assert(json::format_double(1234567.0) == "1234567");
+    assert(json::format_double(-9007199254740991.0) == "-9007199254740991");
+    assert(json::format_double(9007199254740992.0) == "9007199254740992");
+    assert(json::format_double(0.5) == "0.5");
+    assert(json::format_double(0.1) == "0.1");
+    assert(json::format_double(3.141592653589793) == "3.141592653589793");
+    assert(json::format_double(1e-6) == "0.000001");
+    assert(json::format_double(1e-7) == "1e-7");
+    assert(json::format_double(1e20) == "100000000000000000000");
+    assert(json::format_double(1e21) == "1e+21");
+    assert(json::format_double(-1e21) == "-1e+21");
+    assert(json::format_double(std::numeric_limits<double>::quiet_NaN()) == "null");
+    assert(json::format_double(std::numeric_limits<double>::infinity()) == "null");
+    assert(json::format_double(-std::numeric_limits<double>::infinity()) == "null");
+
+    const std::string ctrl(1, '\x07');
+    assert(json::escape("plain-ascii") == "plain-ascii");
+    assert(json::escape("a\"b\\c\nd\te\bf\fg\rh" + ctrl) == "a\\\"b\\\\c\\nd\\te\\bf\\fg\\rh\\u0007");
+
+    Json sample = Json::Object{
+      {"arr", Json::Array{0.0, 1.0, -1.0, 0.25, 1e-7, true, false, nullptr}},
+      {"msg", "line1\n\"quoted\"\\tail"},
+      {"nested", Json::Object{{"k", "v"}}}
+    };
+    std::string buf = "prefix:";
+    json::stringify_into(sample, buf);
+    const std::string rendered = json::stringify(sample);
+    assert(buf == "prefix:" + rendered);
+    assert(rendered == R"({"arr":[0,1,-1,0.25,1e-7,true,false,null],"msg":"line1\n\"quoted\"\\tail","nested":{"k":"v"}})");
+    assert(json::stringify(json::parse(rendered)) == rendered);
+  }
+
   std::cout << "RealityEngine_CPP smoke tests passed\n";
   return 0;
 }
