@@ -704,8 +704,8 @@ paths:
     get:
       tags:
       - Engine
-      summary: 'Stored K-lines (re-kline/2; a stored re-kline/1 as recorded), oldest first by close.commit; a page holds whole
-        commits (RealityEngine_CI#603, #911)'
+      summary: 'Stored K-lines (re-kline/3; a stored re-kline/1 or /2 as recorded), oldest first by close.commit; a page
+        holds whole commits (RealityEngine_CI#603, #911, #1103)'
       parameters:
       - name: outcome
         in: query
@@ -717,7 +717,6 @@ paths:
           - abandoned
           - subsumed
           - interrupted
-          - fed-back
           - windowed
           - quiescent
       - name: kind
@@ -728,6 +727,7 @@ paths:
           enum:
           - episode
           - flow
+          - splice
       - name: openReason
         in: query
         required: false
@@ -737,13 +737,7 @@ paths:
           - departure
           - entry
           - continuation
-          - feedback
-      - name: chain
-        in: query
-        required: false
-        schema:
-          type: string
-        description: A chain's root K-line id; lists the chain's members in record order.
+          - splice
       - name: machine
         in: query
         required: false
@@ -771,7 +765,7 @@ paths:
         description: Default 100, capped at 1000.
       responses:
         '200':
-          description: '{"klines": [re-kline/2 record], "next": commit | null}'
+          description: '{"klines": [re-kline/3 record], "next": commit | null}'
           content:
             application/json:
               schema:
@@ -815,7 +809,7 @@ paths:
     get:
       tags:
       - Engine
-      summary: One stored K-line (re-kline/2, or a stored re-kline/1), its sustain folded in
+      summary: One stored K-line (re-kline/3, or a stored re-kline/1 or /2), its sustain folded in
       parameters:
       - name: id
         in: path
