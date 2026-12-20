@@ -4012,16 +4012,22 @@ private:
     return json::stringify(Json::Object{{"type", "state-update"}, {"state", current_state_json()}});
   }
 
+  bool has_subscribers() const {
+    return (wsHub && wsHub->has_subscribers()) || (sseHub && sseHub->has_subscribers());
+  }
+
   void hub_broadcast(const std::string& text) const {
     wsHub->broadcast(text);
     if (sseHub) sseHub->broadcast(text);
   }
 
   void broadcast_state() const {
+    if (!has_subscribers()) return;
     hub_broadcast(state_update_message());
   }
 
   void broadcast_push_result(const Json& result) const {
+    if (!has_subscribers()) return;
     Json::Object message{{"type", "push-result"}};
     if (result.is_object()) {
       for (const auto& [key, value] : result.object()) message[key] = value;

@@ -59,22 +59,24 @@ public:
   class WebSocketHub {
   public:
     void add(std::shared_ptr<WebSocketConnection> connection);
+    bool has_subscribers() const;
     void broadcast(const std::string& text);
 
   private:
-    std::vector<std::weak_ptr<WebSocketConnection>> connections;
-    std::mutex mutex;
+    mutable std::vector<std::weak_ptr<WebSocketConnection>> connections;
+    mutable std::mutex mutex;
   };
   using WebSocketOpenHandler = std::function<void(std::shared_ptr<WebSocketConnection>)>;
 
   class SseHub {
   public:
+    bool has_subscribers() const;
     void broadcast(const std::string& text);
   private:
     friend class ::reality::http::SseSession;
     void add(std::weak_ptr<SseSession> session);
-    std::vector<std::weak_ptr<SseSession>> sessions;
-    std::mutex mutex;
+    mutable std::vector<std::weak_ptr<SseSession>> sessions;
+    mutable std::mutex mutex;
   };
 
   void route(std::string method, std::string pattern, Handler handler);

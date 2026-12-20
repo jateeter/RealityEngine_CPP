@@ -49,6 +49,15 @@ static int env_int(const char* name, int fallback, int minimum = 1) {
   return std::max(minimum, std::atoi(value));
 }
 
+static size_t env_size(const char* name, size_t fallback, size_t minimum = 0) {
+  const char* value = std::getenv(name);
+  if (!value || !*value) return fallback;
+  char* end = nullptr;
+  unsigned long long parsed = std::strtoull(value, &end, 10);
+  if (end == value || *end != '\0') return fallback;
+  return std::max(minimum, static_cast<size_t>(parsed));
+}
+
 static std::pair<std::regex, std::vector<std::string>> compile_pattern(const std::string& pattern) {
   std::vector<std::string> params;
   std::ostringstream re;
@@ -78,6 +87,19 @@ void Server::route(std::string method, std::string pattern, Handler handler) {
 void Server::WebSocketHub::add(std::shared_ptr<WebSocketConnection> connection) {
   std::lock_guard<std::mutex> lock(mutex);
   connections.push_back(connection);
+}
+
+bool Server::WebSocketHub::has_subscribers() const {
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = connections.begin();
+  while (it != connections.end()) {
+    if (it->expired()) {
+      it = connections.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return !connections.empty();
 }
 
 void Server::WebSocketHub::broadcast(const std::string& text) {
@@ -241,32 +263,76 @@ static std::string make_idempotency_key() {
 }
 
 static Response handle_with_idempotency(const Server& server, Request req) {
+  // Retried POSTs (e.g. PersistentConnection re-sending once on a broken
+  // keep-alive socket) replay the cached response for the same Idempotency-Key.
+  // Bounded by entry count, total retained bytes (CPP#204 — without a byte cap,
+  // 2048 cached /api/perceive replies retained hundreds of MiB under autopush),
+  // and TTL so old replies are reclaimed promptly.
+  struct Entry {
+    Response response;
+    size_t bytes = 0;
+    std::chrono::steady_clock::time_point storedAt;
+  };
   struct Cache {
     std::mutex mutex;
-    std::map<std::string, Response> responses;
+    std::map<std::string, Entry> responses;
     std::deque<std::string> order;
-    size_t capacity = static_cast<size_t>(env_int("HTTP_IDEMPOTENCY_CACHE_SIZE", 2048));
+    size_t totalBytes = 0;
+    size_t capacity = env_size("HTTP_IDEMPOTENCY_CACHE_SIZE", 2048, 0);
+    size_t maxBytes = env_size("HTTP_IDEMPOTENCY_CACHE_MAX_BYTES", 16 * 1024 * 1024, 0);
+    size_t ttlMs = env_size("HTTP_IDEMPOTENCY_CACHE_TTL_MS", 60000, 0);
+
+    void pop_oldest() {
+      if (order.empty()) return;
+      auto it = responses.find(order.front());
+      if (it != responses.end()) {
+        totalBytes = it->second.bytes > totalBytes ? 0 : totalBytes - it->second.bytes;
+        responses.erase(it);
+      }
+      order.pop_front();
+    }
+
+    void evict_expired(std::chrono::steady_clock::time_point now) {
+      if (ttlMs == 0) return;
+      const auto ttl = std::chrono::milliseconds(ttlMs);
+      while (!order.empty()) {
+        auto it = responses.find(order.front());
+        if (it == responses.end()) {
+          order.pop_front();
+          continue;
+        }
+        if (now - it->second.storedAt < ttl) break;
+        pop_oldest();
+      }
+    }
   };
   static Cache cache;
 
   if (req.method != "POST") return server.handle(std::move(req));
   std::string key = idempotency_cache_key(req);
   if (key.empty()) return server.handle(std::move(req));
+  const auto now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.evict_expired(now);
     auto it = cache.responses.find(key);
-    if (it != cache.responses.end()) return it->second;
+    if (it != cache.responses.end()) return it->second.response;
   }
   Response response = server.handle(std::move(req));
   if (response.status >= 200 && response.status < 300) {
+    size_t entryBytes = key.size() + response.body.size() + response.contentType.size();
+    for (const auto& [hk, hv] : response.headers) entryBytes += hk.size() + hv.size();
+    const auto storedAt = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(cache.mutex);
-    if (!cache.responses.count(key)) {
-      cache.responses[key] = response;
-      cache.order.push_back(key);
-      while (cache.order.size() > cache.capacity) {
-        cache.responses.erase(cache.order.front());
-        cache.order.pop_front();
+    cache.evict_expired(storedAt);
+    if (cache.capacity > 0 && cache.maxBytes > 0 && entryBytes <= cache.maxBytes && !cache.responses.count(key)) {
+      while (!cache.order.empty() &&
+             (cache.order.size() >= cache.capacity || cache.totalBytes + entryBytes > cache.maxBytes)) {
+        cache.pop_oldest();
       }
+      cache.responses[key] = Entry{response, entryBytes, storedAt};
+      cache.order.push_back(key);
+      cache.totalBytes += entryBytes;
     }
   }
   return response;
@@ -602,9 +668,23 @@ void Server::SseHub::add(std::weak_ptr<SseSession> session) {
   sessions.push_back(std::move(session));
 }
 
-void Server::SseHub::broadcast(const std::string& text) {
-  const std::string event = "data: " + text + "\n\n";
+bool Server::SseHub::has_subscribers() const {
   std::lock_guard<std::mutex> lock(mutex);
+  auto it = sessions.begin();
+  while (it != sessions.end()) {
+    if (it->expired()) {
+      it = sessions.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return !sessions.empty();
+}
+
+void Server::SseHub::broadcast(const std::string& text) {
+  std::lock_guard<std::mutex> lock(mutex);
+  if (sessions.empty()) return;
+  const std::string event = "data: " + text + "\n\n";
   auto it = sessions.begin();
   while (it != sessions.end()) {
     if (auto session = it->lock()) {

@@ -2066,7 +2066,7 @@ public:
       // RE's (instance, commit) (SURFACE_SPEC "Identity, clock and parity").
       out.object()["clock"] = clock_json(committedAt.lamport, committedAt.commit, step.stepNumber);
       apply_step_facts(out, facts);
-      if (sseHub) sseHub->broadcast(json::stringify(out));
+      if (sseHub && sseHub->has_subscribers()) sseHub->broadcast(json::stringify(out));
       return ok(out);
     });
   }
