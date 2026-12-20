@@ -99,16 +99,28 @@ test: $(BIN_DIR)/reality_engine_tests $(BIN_DIR)/kline_tests $(BIN_DIR)/isre_tes
 	$(BIN_DIR)/http_tls_tests
 	$(BIN_DIR)/a2a_framework_tests
 
+r1: $(BIN_DIR)/reality_engine_server
+	python3 scripts/r1-corpus-replay.py --self-test
+	python3 scripts/r1-corpus-replay.py
+
 e2e-corpus: $(BIN_DIR)/e2e_machine_sequences $(BIN_DIR)/e2e_machine_domains $(BIN_DIR)/e2e_domain_scenarios $(BIN_DIR)/e2e_ai_trigger_dispatch $(BIN_DIR)/e2e_yuma_localai_cascade $(BIN_DIR)/cesgen_oracles_parity $(BIN_DIR)/cesgen_provenance $(BIN_DIR)/cesgen_composition $(BIN_DIR)/cesgen_governance $(BIN_DIR)/cesgen_deprecation
-	$(BIN_DIR)/e2e_machine_sequences ../RealityEngine_Machines/machines
-	$(BIN_DIR)/e2e_machine_domains ../RealityEngine_Machines/machines
-	$(BIN_DIR)/e2e_domain_scenarios ../RealityEngine_Machines/machines
-	$(BIN_DIR)/e2e_ai_trigger_dispatch ../RealityEngine_Machines/machines
-	$(BIN_DIR)/e2e_yuma_localai_cascade ../RealityEngine_Machines/machines
-	$(BIN_DIR)/cesgen_oracles_parity ../RealityEngine_Machines/oracles.json ../RealityEngine_Machines/machines
-	$(BIN_DIR)/cesgen_provenance ../RealityEngine_Machines/machines
-	$(BIN_DIR)/cesgen_composition ../RealityEngine_Machines/machines
-	$(BIN_DIR)/cesgen_governance ../RealityEngine_Machines/machines
+	@CORPUS_DIR="$${RE_MACHINES_DIR:-../RealityEngine_Machines/machines}"; \
+	if [ ! -d "$$CORPUS_DIR" ]; then echo "ERROR: corpus directory not found: $$CORPUS_DIR (set RE_MACHINES_DIR)" >&2; exit 1; fi; \
+	if [ -z "$${RE_MACHINES_DIR:-}" ] && [ -d ../RealityEngine_Machines/.git ]; then \
+	  _c="$$(git -C ../RealityEngine_Machines rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"; \
+	  _b="$$(git -C ../RealityEngine_Machines rev-parse --abbrev-ref HEAD 2>/dev/null || echo detached)"; \
+	  _lr="$$(git -C ../RealityEngine_Machines rev-list --left-right --count origin/main...HEAD 2>/dev/null || true)"; \
+	  echo "e2e-corpus: corpus=sibling:$$_c branch=$$_b counts(behind ahead)=$$_lr dir=$$CORPUS_DIR"; \
+	fi; \
+	$(BIN_DIR)/e2e_machine_sequences "$$CORPUS_DIR" && \
+	$(BIN_DIR)/e2e_machine_domains "$$CORPUS_DIR" && \
+	$(BIN_DIR)/e2e_domain_scenarios "$$CORPUS_DIR" && \
+	$(BIN_DIR)/e2e_ai_trigger_dispatch "$$CORPUS_DIR" && \
+	$(BIN_DIR)/e2e_yuma_localai_cascade "$$CORPUS_DIR" && \
+	$(BIN_DIR)/cesgen_oracles_parity "$$(dirname "$$CORPUS_DIR")/oracles.json" "$$CORPUS_DIR" && \
+	$(BIN_DIR)/cesgen_provenance "$$CORPUS_DIR" && \
+	$(BIN_DIR)/cesgen_composition "$$CORPUS_DIR" && \
+	$(BIN_DIR)/cesgen_governance "$$CORPUS_DIR" && \
 	$(BIN_DIR)/cesgen_deprecation tests/fixtures/cesgen_deprecation_rs_flipflop.json
 
 e2e-services: $(BIN_DIR)/reality_engine_server $(BIN_DIR)/perception_engine_server $(BIN_DIR)/reality_engine_cli
