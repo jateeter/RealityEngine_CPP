@@ -26,6 +26,7 @@
 #include "reality/reality.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -122,10 +123,40 @@ struct WalkSummary {
   int envelopesResolved = 0;
 };
 
-constexpr int kExpectedMachinesWithTriggers = 1058;
-constexpr int kExpectedInputSequencesRun = 5126;
-constexpr int kExpectedOutputsProduced = 4251;
-constexpr int kExpectedEnvelopesResolved = 4251;
+// No corpus count is pinned here (owner, 2026-12-20; RealityEngine_CI#1101, #266).
+// The declarative counts come from the corpus's own validator,
+// RealityEngine_Machines scripts/trigger_dispatch_inventory.py, run against the
+// corpus this test walks. What the engine produces from those sequences (outputs,
+// envelopes) is judged by the five voters' agreement in the regression
+// (machine-output-parity, escalation-dispatch). An output no triggerConfig rule
+// matches resolves no envelope, as the dispatcher drops it, so the two are not
+// equal in general; each resolved envelope is checked field by field instead.
+struct Inventory {
+  int machinesWithTriggers = -1;
+  int inputSequences = -1;
+};
+
+int json_int(const std::string& text, const std::string& key) {
+  const auto at = text.find("\"" + key + "\":");
+  if (at == std::string::npos) return -1;
+  return std::atoi(text.c_str() + at + key.size() + 3);
+}
+
+Inventory corpus_inventory(const std::filesystem::path& machinesDir) {
+  const auto script = machinesDir.parent_path() / "scripts" / "trigger_dispatch_inventory.py";
+  Inventory inv;
+  if (!std::filesystem::exists(script)) return inv;
+  const std::string cmd = "python3 '" + script.string() + "' --machines '" + machinesDir.string() + "'";
+  FILE* pipe = popen(cmd.c_str(), "r");
+  if (!pipe) return inv;
+  std::string out;
+  char buf[256];
+  while (fgets(buf, sizeof buf, pipe)) out += buf;
+  if (pclose(pipe) != 0) return inv;
+  inv.machinesWithTriggers = json_int(out, "machinesWithTriggers");
+  inv.inputSequences = json_int(out, "inputSequences");
+  return inv;
+}
 
 // Walk a single machine file.  Skips files whose machine doesn't declare
 // triggerConfig + agentBinding — those aren't AI-routed and have
@@ -356,22 +387,15 @@ int main(int argc, char** argv) {
   test_agx051_envelope_pins(machinesDir);
   test_agx055_envelope_pins(machinesDir);
 
-  EXPECT(sum.machinesWithTriggers == kExpectedMachinesWithTriggers,
-         "trigger corpus parity drift: machinesWithTriggers expected " +
-         std::to_string(kExpectedMachinesWithTriggers) + ", got " +
-         std::to_string(sum.machinesWithTriggers));
-  EXPECT(sum.inputSequencesRun == kExpectedInputSequencesRun,
-         "trigger corpus parity drift: inputSequencesRun expected " +
-         std::to_string(kExpectedInputSequencesRun) + ", got " +
-         std::to_string(sum.inputSequencesRun));
-  EXPECT(sum.outputsProduced == kExpectedOutputsProduced,
-         "trigger corpus parity drift: outputsProduced expected " +
-         std::to_string(kExpectedOutputsProduced) + ", got " +
-         std::to_string(sum.outputsProduced));
-  EXPECT(sum.envelopesResolved == kExpectedEnvelopesResolved,
-         "trigger corpus parity drift: envelopesResolved expected " +
-         std::to_string(kExpectedEnvelopesResolved) + ", got " +
-         std::to_string(sum.envelopesResolved));
+  const Inventory inv = corpus_inventory(machinesDir);
+  EXPECT(inv.machinesWithTriggers >= 0 && inv.inputSequences >= 0,
+         "the corpus validator scripts/trigger_dispatch_inventory.py did not run beside " + machinesDir.string());
+  EXPECT(sum.machinesWithTriggers == inv.machinesWithTriggers,
+         "machinesWithTriggers: walked " + std::to_string(sum.machinesWithTriggers) +
+         ", the corpus declares " + std::to_string(inv.machinesWithTriggers));
+  EXPECT(sum.inputSequencesRun == inv.inputSequences,
+         "inputSequencesRun: walked " + std::to_string(sum.inputSequencesRun) +
+         ", the corpus declares " + std::to_string(inv.inputSequences));
 
   std::cout << "E2E AI trigger dispatch summary\n"
             << "  machines with triggerConfig+agentBinding:      " << sum.machinesWithTriggers << "\n"
