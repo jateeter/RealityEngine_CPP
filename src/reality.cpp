@@ -882,12 +882,17 @@ OutputArbiter::Decision OutputArbiter::arbitrate(const std::map<std::string, std
     // consumer asking either question got an answer from some runtimes and
     // null from the rest (RealityEngine_CI#410).
     Json::Array sources;
-    for (const auto& o : all) sources.emplace_back(o.id);
+    std::vector<AssertedOutputMember> members;
+    members.reserve(all.size());
+    for (const auto& o : all) {
+      sources.emplace_back(o.id);
+      members.push_back({o.id, o.vector, o.provenance});
+    }
     output = OutputVector{make_id("machine-output"), all.front().vector,
                           {{"arbiter", true},
                            {"combinedFrom", static_cast<double>(all.size())},
                            {"sources", sources}},
-                          now_ms(), all.front().provenance};
+                          now_ms(), all.front().provenance, std::move(members)};
   }
   return {should, output, rule, totalSequences, withOutput};
 }
@@ -1117,7 +1122,7 @@ std::optional<MachineTransitionResult> PerceptualSpaceRuntime::whatif_machine(
   return copy.process_input(input, overrideType);
 }
 
-std::vector<OutputVector> PerceptualSpaceRuntime::process_across_machines(const Vector& input) {
+std::vector<EngineProcessOutput> PerceptualSpaceRuntime::process_across_machines(const Vector& input) {
   // 1. Atomic collection. The machine set is sampled once, as one consistent
   //    view, so a machine added or removed partway cannot appear in some
   //    results and not others (RealityEngine_CI#254, property 1). Pointers into
@@ -1155,17 +1160,18 @@ std::vector<OutputVector> PerceptualSpaceRuntime::process_across_machines(const 
   // 2. Machine-level parallelism, on the pool the step phase already uses.
   //    Machines are independent at this boundary — process_input touches only
   //    its own machine's sequences.
-  std::vector<std::optional<OutputVector>> results(jobs.size());
-  std::vector<std::future<std::optional<OutputVector>>> futures;
+  std::vector<std::optional<EngineProcessOutput>> results(jobs.size());
+  std::vector<std::future<std::optional<EngineProcessOutput>>> futures;
   futures.reserve(jobs.size());
   auto& pool = domain_workers();
   if (!pool.try_reserve(jobs.size())) throw std::runtime_error("Domain worker queue is full");
   size_t unsubmitted = jobs.size();
   try {
     for (const auto& job : jobs) {
-      auto future = pool.submit_reserved([job]() -> std::optional<OutputVector> {
+      auto future = pool.submit_reserved([job]() -> std::optional<EngineProcessOutput> {
         auto r = job.machine->process_input(job.slice);
-        return r.machineOutput;
+        if (!r.machineOutput) return std::nullopt;
+        return EngineProcessOutput{std::move(*r.machineOutput), std::move(r.mergedOutput)};
       });
       --unsubmitted;
       futures.push_back(std::move(future));
@@ -1179,7 +1185,7 @@ std::vector<OutputVector> PerceptualSpaceRuntime::process_across_machines(const 
   //    which worker finished first.
   for (size_t i = 0; i < futures.size(); ++i) results[i] = futures[i].get();
 
-  std::vector<OutputVector> outputs;
+  std::vector<EngineProcessOutput> outputs;
   outputs.reserve(results.size());
   for (auto& r : results) if (r) outputs.push_back(std::move(*r));
   return outputs;
@@ -3256,13 +3262,28 @@ StorageFootprint storage_footprint(size_t length, int bitsPerElement) {
 Json to_json(const OutputVector& o) {
   Json::Array prov;
   for (const auto& vid : o.provenance) prov.emplace_back(vid);
-  return Json::Object{
+  Json::Object obj{
     {"id", o.id},
     {"vector", json::numbers(o.vector)},
     {"metadata", o.metadata},
     {"timestamp", static_cast<double>(o.timestamp)},
     {"provenance", prov}
   };
+  if (!o.assertedOutputs.empty()) {
+    Json::Array members;
+    members.reserve(o.assertedOutputs.size());
+    for (const auto& m : o.assertedOutputs) {
+      Json::Array mprov;
+      for (const auto& vid : m.provenance) mprov.emplace_back(vid);
+      members.push_back(Json::Object{
+        {"outputVectorId", m.outputVectorId},
+        {"vector", json::numbers(m.vector)},
+        {"provenance", mprov}
+      });
+    }
+    obj["assertedOutputs"] = std::move(members);
+  }
+  return obj;
 }
 Json to_json(const SequenceResult& r) {
   Json::Array matched, activated, outputs;
