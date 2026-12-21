@@ -58,6 +58,7 @@
 #include "reality/generated/AGX055_yuma-facility-ai-synthesis-bridge.hpp"
 #include "reality/generated/AICapacityThrottler.hpp"
 #include "reality/generated/AICoolingRegulator.hpp"
+#include "reality/generated/AIDocumentReviewWorkflow.hpp"
 #include "reality/generated/AIHardwareResilience.hpp"
 #include "reality/generated/AIModelWellness.hpp"
 #include "reality/generated/AIPowerEfficiency.hpp"
