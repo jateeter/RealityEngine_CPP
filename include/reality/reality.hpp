@@ -1233,6 +1233,7 @@ public:
   };
   std::vector<CompositionCell> composition() const;
   void update_from_perceptual_space(const Vector& values);
+  void clear_clone_block(int offset);
   void advance();
   void reset();
   // `lastPush` is the last step object, not a timestamp: SURFACE_SPEC.md,

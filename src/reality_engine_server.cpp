@@ -2035,6 +2035,11 @@ public:
       StepFacts facts;
       {
         std::lock_guard<std::mutex> lock(spaceRuntimeMutex);
+        if(body.object().count("cloneGenerations")) {
+          const auto& g=body.at("cloneGenerations");if(!g.is_object())return http::error_response("invalid clone generation snapshot",400);
+          auto live=cloneSpace.live();if(g.object().size()!=live.size())return http::error_response("stale clone generation snapshot",409);
+          for(const auto& c:live)if(!g.at(c.cloneId).is_number()||g.at(c.cloneId).as_number(-1)!=c.generation)return http::error_response("stale clone generation snapshot",409);
+        }
         step = spaceRuntime.process_immediate(assembled, overrideType);
         committedAt = lastCommit;
         facts = step_facts(step.stepNumber);

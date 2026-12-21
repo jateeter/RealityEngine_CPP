@@ -1,3 +1,4 @@
+#include "reality/clone_composition.hpp"
 #include "reality/a2a_framework.hpp"
 #include "reality/http.hpp"
 #include "reality/participant_clock.hpp"
@@ -3030,7 +3031,18 @@ private:
     return nullptr;
   }
 
-  http::Response ingest_completion(const Json& body) {
+  http::Response ingest_completion(const Json& originalBody) {
+    Json body=originalBody;
+    if(body.is_object()&&(body.object().count("cloneId")||body.object().count("generation"))) {
+      try {
+        auto cs=read_clones(false);const auto& c=clone_composition::destination(body,cs);
+        std::string sid="clone-completion:"+c.key();body.object()["sensorId"]=sid;
+        body.object()["region"]=Json::Object{{"offset",c.input},{"length",c.inputLength}};
+        body.object()["triggerPush"]=false;body.object()["active"]=true;
+      }catch(const clone_composition::Error& e){return http::error_response(e.what(),e.status);}
+       catch(const std::exception& e){return http::error_response(e.what(),502);}
+    }
+
     if (!body.is_object()) return http::error_response("completion body must be a JSON object", 400);
 
     const std::string sourceMappingId = body.at("sourceMappingId").as_string(body.at("mappingId").as_string());
@@ -3568,13 +3580,50 @@ private:
     return ok(result);
   }
 
+  std::vector<clone_composition::Allocation> clonePrevious;
+  std::map<std::string,Json> cloneDefinitionCache;
+  std::vector<clone_composition::Allocation> read_clones(bool definitions) {
+    auto cs=clone_composition::allocations(json::parse(http::get(realityEngineUrl+"/api/engine/clones")));
+    if(definitions) {
+      std::set<std::string> live;
+      for(const auto& c:cs)live.insert(c.key());
+      {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        for(auto it=cloneDefinitionCache.begin();it!=cloneDefinitionCache.end();) {
+          if(!live.count(it->first))it=cloneDefinitionCache.erase(it);else ++it;
+        }
+      }
+      for(auto& c:cs) {
+        bool cached=false;
+        { std::lock_guard<std::mutex> lock(stateMutex);
+          auto it=cloneDefinitionCache.find(c.key());
+          if(it!=cloneDefinitionCache.end()){c.rules=it->second;cached=true;}
+        }
+        if(!cached) {
+          auto data=json::parse(http::get(realityEngineUrl+"/api/machines/"+path_segment(c.id)+"/export"));
+          clone_composition::rules(c,data.at("machine").is_object()?data.at("machine"):data);
+          std::lock_guard<std::mutex> lock(stateMutex); cloneDefinitionCache[c.key()]=c.rules;
+        }
+      }
+    }
+    return cs;
+  }
+  void prepare_clones(const std::vector<clone_composition::Allocation>& cs){
+    std::set<std::string> live,prior;for(const auto& c:cs)live.insert(c.key());for(const auto& c:clonePrevious)prior.insert(c.key());
+    for(const auto& source:engine.get_sources())if(source.sensorId.rfind("clone-completion:",0)==0&&!live.count(source.sensorId.substr(17)))engine.remove_source(source.id);
+    for(const auto& group:{clonePrevious,cs})for(const auto& c:group)if(!live.count(c.key())||!prior.count(c.key()))engine.clear_clone_block(c.block);
+  }
   http::Response execute_push(bool includeMachineResults, const Json& only = Json()) {
+    std::vector<clone_composition::Allocation> clones;
+    try{clones=read_clones(true);}catch(const std::exception& e){return ok(Json::Object{{"success",false},{"step",nullptr},{"timestamp",static_cast<double>(now_ms())},{"globalStep",current_global_step()},{"error",e.what()}});}
+
     Vector vector;
     MatchAlgorithm matchAlgorithm;
     std::vector<isre::Winner> isreCells;
     Json isreFolds = Json::Array{};
     {
       std::lock_guard<std::mutex> lock(stateMutex);
+      prepare_clones(clones);
       vector = engine.assemble_vector();
       // The push is the transition: record what this assembly resolved. A read
       // of /api/state assembles too, and must not count (§4.4b).
@@ -3590,6 +3639,7 @@ private:
     }
     Json payload = Json::Object{
       {"vector", json::numbers(vector)},
+      {"cloneGenerations", clone_composition::generations(clones)},
       {"matchAlgorithm", to_string(matchAlgorithm)},
       // No matchAlgorithmOverride. This sent one on EVERY push, which made each
       // element's declared comparatorType inoperative: an override outranks it
@@ -3673,7 +3723,8 @@ private:
         if (parsed.at("perceptualSpace").is_array()) {
           auto ps = json::to_numbers(parsed.at("perceptualSpace"));
           ps = aggregator::aggregate_machine_outputs(std::move(ps), parsed.at("machineResults"));
-          engine.update_from_perceptual_space(ps);
+          engine.update_from_perceptual_space(clone_composition::fold(std::move(ps),clones));
+          clonePrevious=clones;
         }
         engine.advance();
         lastPushClock = participantClock.commit_step();  // a completed push is the PE's commit (#600)
