@@ -2141,6 +2141,20 @@ int main() {
       assert((keys == std::set<std::string>{"arbiter", "combinedFrom", "sources"}));
     }
 
+    // Owner ruling 2026-12-20 (RealityEngine_Machines#164 Reading 2):
+    // machineOutput carries the full set of asserting members in canonical fold
+    // order, without adding keys to metadata.
+    assert(r.machineOutput->assertedOutputs.size() == 2);
+    assert((r.machineOutput->assertedOutputs[0].vector == Vector{1.0, 0.0}));
+    assert((r.machineOutput->assertedOutputs[1].vector == Vector{0.0, 1.0}));
+    {
+      Json moJson = to_json(*r.machineOutput);
+      const auto& ao = moJson.at("assertedOutputs").array();
+      assert(ao.size() == 2);
+      assert(ao[0].at("outputVectorId").as_string() == r.machineOutput->assertedOutputs[0].outputVectorId);
+      assert(ao[1].at("outputVectorId").as_string() == r.machineOutput->assertedOutputs[1].outputVectorId);
+    }
+
     // A single contributor folds to itself, so the two agree — the case that
     // would hide a broken fold if it were the only one tested.
     Machine solo = make_multi_sequence_machine("machine-solo-fold", {

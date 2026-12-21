@@ -197,6 +197,12 @@ struct MatchResult {
   std::map<std::string, Json> metadata;
 };
 
+struct AssertedOutputMember {
+  std::string outputVectorId;
+  Vector vector;
+  std::vector<std::string> provenance;
+};
+
 struct OutputVector {
   std::string id;
   Vector vector;
@@ -208,6 +214,15 @@ struct OutputVector {
   // sides.  Empty when the asserter was an isInitial vector emitting on
   // first match (chain is just [vector.id]).
   std::vector<std::string> provenance;
+  // Non-empty on combined `machineOutput` values: every asserting member's
+  // corpus outputVectorId, vector, and provenance in canonical fold order
+  // (owner ruling 2026-12-20, RealityEngine_Machines#164 Reading 2).
+  std::vector<AssertedOutputMember> assertedOutputs;
+};
+
+struct EngineProcessOutput {
+  OutputVector machineOutput;
+  std::optional<Vector> mergedOutput;
 };
 
 struct SequenceResult {
@@ -862,7 +877,7 @@ public:
   // perceptualMapping.input — or a machine-space vector applied to every
   // machine unchanged (SURFACE_SPEC.md, "The input may be universal or
   // machine-space, and length says which"; RealityEngine_CI#267).
-  std::vector<OutputVector> process_across_machines(const Vector& input);
+  std::vector<EngineProcessOutput> process_across_machines(const Vector& input);
 
   // Drive ONE running machine, by id.
   //

@@ -1083,7 +1083,11 @@ public:
       // asks for and the serial loop did not: one atomic collection of the
       // machine set, and machine-level parallelism over it.
       std::lock_guard<std::mutex> lock(spaceRuntimeMutex);
-      for (auto& out : spaceRuntime.process_across_machines(vec)) outputs.push_back(to_json(out));
+      for (auto& item : spaceRuntime.process_across_machines(vec)) {
+        auto jsonVal = to_json(item.machineOutput);
+        jsonVal.object()["mergedOutput"] = item.mergedOutput ? Json(json::numbers(*item.mergedOutput)) : Json(nullptr);
+        outputs.push_back(std::move(jsonVal));
+      }
       auto result = Json::Object{{"inputEvent", json::numbers(vec)}, {"timestamp", static_cast<double>(now_ms())}, {"outputs", outputs}};
       record_engine_history(Json::Object{{"type", "engine-process"}, {"result", result}});
       return ok(Json::Object{{"result", result}});
