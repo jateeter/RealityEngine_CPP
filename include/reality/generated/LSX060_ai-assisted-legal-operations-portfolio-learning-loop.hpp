@@ -12,7 +12,7 @@ inline constexpr std::string_view machine_slug  = "LSX060_ai-assisted-legal-oper
 
 inline constexpr int input_offset  = 2515;
 inline constexpr int input_length  = 4;
-inline constexpr int output_offset = 2435;
+inline constexpr int output_offset = 2519;
 inline constexpr int output_length = 4;
 
 enum class StateId {
