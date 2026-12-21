@@ -2288,8 +2288,12 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
     }
     // An unlatched cell no entry wrote at this step holds the don't-care
     // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+    // Once per cell: two machines presenting into one region both name it
+    // (RealityEngine_CI#1108).
+    std::set<int> dontCareCommitted;
     for (int cell : dontCareCells) {
       if (cell < 0 || cell >= dim || fanIn[static_cast<size_t>(cell)] != 0) continue;
+      if (!dontCareCommitted.insert(cell).second) continue;
       space.set_cell(cell, kDontCareSymbol);
       osre.nonZero.push_back({cell, kDontCareSymbol});
     }
