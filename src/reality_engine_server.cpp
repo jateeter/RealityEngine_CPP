@@ -366,7 +366,6 @@ public:
       f.sequence = q("sequence");
       f.kind = q("kind");
       f.openReason = q("openReason");
-      f.chain = q("chain");
       klines->begin_if_pending();
       return ok(klines->list(f, since, static_cast<int>(limit)));
     });
