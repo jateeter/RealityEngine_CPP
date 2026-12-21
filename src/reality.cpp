@@ -2906,6 +2906,13 @@ Vector PerceptionEngine::assemble_vector(std::vector<FoldRecord>* folds) const {
   }
   return out;
 }
+void PerceptionEngine::clear_clone_block(int offset) {
+  for (int i=offset; i<offset+64; ++i) {
+    if (static_cast<size_t>(i)<persistentVector.size()) persistentVector[i]=0.;
+    osreFold.erase(i);
+  }
+}
+
 void PerceptionEngine::update_from_perceptual_space(const Vector& values) {
   // The RE grows its perceptual space to fit every loaded machine's mapping,
   // so it may hand back a vector larger than ours.  Adopt that length instead
