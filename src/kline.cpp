@@ -727,7 +727,7 @@ void Tracker::on_step(const StepView& v) {
   rec.commit = v.commit;
   if (v.isre) rec.isre = *v.isre;
   if (v.osre) rec.osre = *v.osre;
-  for (const auto& op : sim.mergeBatch) rec.ops.push_back({op.machineName, op.region, op.values, op.sequenceIds});
+  for (const auto& op : sim.mergeBatch) if (!op.hold) rec.ops.push_back({op.machineName, op.region, op.values, op.sequenceIds});
   std::map<std::string, std::vector<ActiveEntry>> beforeOf;  // active(before k), per machine
   for (const auto& [name, m] : byName) {
     if (m->perceptualMapping)

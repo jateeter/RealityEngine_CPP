@@ -4786,6 +4786,8 @@ private:
     if (!mergeBatch.is_array()) return summary;
 
     for (const auto& op : mergeBatch.array()) {
+      // A hold entry asserts nothing, so it dispatches nothing (1.6.3).
+      if (op.at("hold").as_bool()) continue;
       ++summary.mergeOps;
       if (!op.at("governance").is_object()) {
         ++summary.droppedNoGovernance;

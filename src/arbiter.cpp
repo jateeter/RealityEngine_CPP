@@ -130,6 +130,15 @@ double resolve_cell(int cell, int instant,
                     std::optional<ArbitrationRecord>& record) {
   record.reset();
   if (contributions.empty()) return 0.0;
+  // -1, the don't-care a hold entry carries for an unlatched cell, abstains
+  // (SURFACE_SPEC 1.6.1, 1.6.3): the cell resolves over the rest, and is -1
+  // when every contribution abstains.
+  if (std::any_of(contributions.begin(), contributions.end(), [](const Contribution& c) { return c.value == -1.0; })) {
+    std::vector<Contribution> present;
+    for (const auto& c : contributions) if (c.value != -1.0) present.push_back(c);
+    if (present.empty()) return -1.0;
+    return resolve_cell(cell, instant, present, entry, record);
+  }
   // A single contributor resolves to itself regardless of declared rule
   // (contract 4.5) and needs no record.
   if (contributions.size() == 1) return contributions.front().value;
