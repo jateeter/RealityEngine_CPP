@@ -1019,7 +1019,9 @@ void Tracker::on_step(const StepView& v) {
                 }
               }
             }
-            // An event with outputs stays active after it matches (a milestone).
+            // An event with outputs that is Active after it matches (a milestone):
+            // only when a matched event passed it Active again, its own self-loop
+            // included (RealityEngine_CI#1028).
             if (!ev.output_vectors().empty() && isActive(e)) next.insert(e);
           } else if (firstFailed.empty()) {
             firstFailed = e;

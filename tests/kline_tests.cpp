@@ -156,8 +156,8 @@ int main() {
     r.step({{0, 1}});              // 0: e0 departs
     r.step({{1, 1}});              // 1: e1
     r.step({{0, 1}, {1, 1}});      // 2: e2 completes
-    r.step({{0, 1}, {1, 1}});      // 3: sustain
-    r.step({});                    // 4: sustain ends
+    r.step({{0, 1}, {1, 1}});      // 3: nothing passed e2 Active: the sustain ends
+    r.step({});                    // 4: nothing
     r.step({{0, 1}});              // 5: departs again
     r.step({{0, 1}, {1, 1}});      // 6: e1 fails at element 0
     auto recs = r.records();
@@ -166,8 +166,10 @@ int main() {
     if (c.is_object()) {
       CHECK((path_of(c) == std::vector<std::string>{"e0@0", "e1@1", "e2@2"}), "its path is the episode");
       CHECK(static_cast<long>(c.at("close").at("step").as_number()) == 2, "it closes at the first final match");
-      CHECK(c.at("sustain").at("ended").as_bool() && static_cast<long>(c.at("sustain").at("through").as_number()) == 3,
-            "sustain runs through step 3 and ends");
+      // A matched event keeps nothing (RealityEngine_CI#1028): e2 is not
+      // Active at step 3, so its sustain is the completing step alone.
+      CHECK(c.at("sustain").at("ended").as_bool() && static_cast<long>(c.at("sustain").at("through").as_number()) == 2,
+            "the sustain is the completing step and ends at the next");
       CHECK(c.at("pairs").array().size() == 3, "one pair per step of the span");
       CHECK(c.at("difference").is_null() && c.at("reason").is_null(), "no difference, no reason");
     }
@@ -220,10 +222,11 @@ int main() {
     CHECK(d2.asserted.count({"Linear", "lin"}) == 1 && d2.closed.size() == 1 &&
               d2.asserted.at({"Linear", "lin"}) == d2.closed[0].at("id").as_string(),
           "the completed K-line asserted the step's output");
-    r.step({{0, 1}, {1, 1}});  // 3: sustain
-    CHECK(r.tracker.last_delta().asserted.count({"Linear", "lin"}) == 1, "a sustaining K-line still asserts");
-    r.step({});                // 4: sustain ends
+    r.step({{0, 1}, {1, 1}});  // 3: nothing passed e2 Active (RealityEngine_CI#1028)
+    CHECK(r.tracker.last_delta().asserted.count({"Linear", "lin"}) == 0, "nothing asserts once the final event is inactive");
     CHECK(r.tracker.last_delta().sustainEnded.size() == 1, "the sustain's end is in the delta");
+    r.step({});                // 4: nothing
+    CHECK(r.tracker.last_delta().sustainEnded.empty(), "a sustain ends once");
   }
 
   std::cout << "one-event: opens and completes on one step; consecutive matches are sustain\n";
@@ -267,20 +270,27 @@ int main() {
   std::cout << "merge: the younger K-line is subsumed by the older\n";
   {
     Rig r;
+    // Two open K-lines pass the same successor Active on one step: L1 on
+    // m0 m1 m1b, L2 on mY mZ. The older claims m2; the younger's claim is
+    // refused and, holding nothing, it is subsumed. A matched event keeps
+    // nothing (RealityEngine_CI#1028), so a merge is two paths reaching one
+    // event on the same step.
     r.add(machine("Merge", 6, 16, "mg",
-                  event("m0", {1, 0}, true, {"m1"}, false) + "," + event("m1", {1, 0}, false, {"m2"}, false) + "," +
-                      event("m2", {1, 0}, false, {}, true)));
-    // A failing event is cleared before successors are activated, so a merge
-    // needs the held successor to stay active: here L1's m2 matches (a final
-    // event stays active) on the step L2's m1 tries to activate it.
-    r.step({{6, 1}});  // 0: L1 holds m1
-    r.step({{6, 1}});  // 1: L1 -> m2; L2 departs holding m1
-    r.step({{6, 1}});  // 2: L1's m2 completes; L2's m1 -> m2 is refused: subsumed
+                  event("m0", {1, 0}, true, {"m1"}, false) + "," + event("m1", {0, 1}, false, {"m1b"}, false) + "," +
+                      event("m1b", {1, 1}, false, {"m2"}, false) + "," + event("mY", {0, 1}, true, {"mZ"}, false) + "," +
+                      event("mZ", {1, 1}, false, {"m2"}, false) + "," + event("m2", {1, 0}, false, {}, true)));
+    r.step({{6, 1}});           // 0: L1 departs on m0, holds m1
+    r.step({{7, 1}});           // 1: L1 -> m1b; L2 departs on mY, holds mZ
+    r.step({{6, 1}, {7, 1}});   // 2: L1's m1b and L2's mZ both pass m2 Active: L2 is subsumed
+    r.step({{6, 1}});           // 3: L1's m2 completes
     auto recs = r.records();
     Json older = find(recs, "Merge", "completed", 0);
     Json younger = find(recs, "Merge", "subsumed", 1);
-    CHECK(older.is_object(), "the older completes and keeps the event");
-    CHECK(younger.is_object(), "the younger is subsumed");
+    CHECK(older.is_object() && (path_of(older) == std::vector<std::string>{"m0@0", "m1@1", "m1b@2", "m2@3"}),
+          "the older completes and keeps the event");
+    CHECK(younger.is_object() && (path_of(younger) == std::vector<std::string>{"mY@1", "mZ@2"}) &&
+              num(younger.at("close").at("step")) == 2,
+          "the younger is subsumed on the step of the merge");
     if (older.is_object() && younger.is_object())
       CHECK(younger.at("subsumedBy").as_string() == older.at("id").as_string(), "subsumedBy names the older");
   }
@@ -417,12 +427,25 @@ int main() {
       CHECK(y.at("chain").as_string() == x.at("id").as_string(), "RS2's member joined RS1's chain");
       CHECK(jcs(y.at("fedBy")) == "[\"" + x.at("id").as_string() + "\"]", "fed by RS1's member");
     }
-    CHECK(z.is_object() && z.at("outcome").as_string() == "completed", "a feedback K-line opens on RS1 at step 5 and completes");
+    // z holds b at step 5; b no longer stays Active by matching
+    // (RealityEngine_CI#1028), so the c at step 6 belongs to an earlier
+    // K-line's path and z is subsumed.
+    CHECK(z.is_object() && z.at("outcome").as_string() == "subsumed", "a feedback K-line opens on RS1 at step 5 and is subsumed");
     if (x.is_object() && y.is_object() && z.is_object()) {
       CHECK(z.at("continues").as_string() == x.at("id").as_string(), "it carries RS1's member on");
       CHECK(z.at("chain").as_string() == z.at("id").as_string(), "and roots a new chain");
       CHECK(jcs(z.at("fedBy")) == "[\"" + y.at("id").as_string() + "\"]", "fed by RS2's member");
     }
+    // Two RS2 K-lines assert at step 4: the one from step 2, still sustaining,
+    // and the one from step 3, completing. The feed is the newer, so RS1's member
+    // from step 1 closes fed-back at step 5, and the c at step 6 completes a
+    // feedback K-line that carries it on (RealityEngine_CI#1028).
+    Json x1 = find(recs, "RS1", "fed-back", 1);
+    Json z1 = find_reason(recs, "RS1", "feedback", 6);
+    CHECK(x1.is_object() && num(x1.at("close").at("step")) == 5, "RS1's member from step 1 closes fed-back at step 5");
+    CHECK(x1.is_object() && z1.is_object() && z1.at("outcome").as_string() == "completed" &&
+              z1.at("continues").as_string() == x1.at("id").as_string(),
+          "a feedback K-line opens on RS1 at step 6, completes and carries it on");
   }
 
   std::cout << "self-feed is one member, one run\n";
