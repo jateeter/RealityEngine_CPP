@@ -2306,6 +2306,8 @@ private:
     if (!mergeBatch.is_array()) return;
     for (auto& operation : mergeBatch.array()) {
       if (!operation.is_object()) continue;
+      // A hold entry carries -1, which no packing encodes (1.6.3).
+      if (operation.at("hold").as_bool()) continue;
       const int bits = bits_per_element_for_machine(operation.at("machineId").as_string());
       const Vector values = json::to_numbers(operation.at("values"));
       Json::Object packed{

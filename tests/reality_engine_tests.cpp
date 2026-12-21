@@ -1542,8 +1542,95 @@ static void verify_cell_read_and_comparator_names() {
   assert(g.sequence_map().at("s").all_vectors()[0].match({0.7}).matched);
 }
 
+// Latched and single-shot outputs (SURFACE_SPEC 1.6.3, RealityEngine_CI#1028
+// part 2). latchedOutput on the event, CES or machine, nearest wins; declared
+// nowhere, single-shot. A single-shot cell goes to -1 the step after it is
+// presented and stays there; a latched one holds through a hold entry.
+static void verify_latched_outputs() {
+  auto machine = [](const std::string& machineLatch, const std::string& seqLatch, const std::string& eventLatch) {
+    return load_machine_from_json_string(
+        R"({"version": "1.0.0", "machine": {"name": "L")" + machineLatch +
+        R"(, "perceptualMapping": {"input": {"offset": 0, "length": 1}, "output": {"offset": 10, "length": 2}},
+            "sequences": [{"id": "s")" + seqLatch + R"(, "events": [{"id": "e", "isInitial": true)" + eventLatch +
+        R"(, "elements": [{"value": 1}], "outputEvents": [{"id": "o", "vector": [1, 0]}]}]}]}})",
+        "machine-l");
+  };
+  Vector fire(16, 0.0), quiet(16, 0.0);
+  fire[0] = 1.0;
+  auto holds = [](const SimulationStep& st) {
+    int n = 0;
+    for (const auto& op : st.mergeBatch) if (op.hold) ++n;
+    return n;
+  };
+  auto osreAt = [](const PerceptualSpaceRuntime& sim, int cell) {
+    const auto history = sim.osre_history();
+    for (const auto& c : history.back().nonZero) if (c.index == cell) return c.value;
+    return 0.0;
+  };
+
+  // The resolution order.
+  assert(!machine("", "", "").output_latched("s", "e"));
+  assert(machine(R"(, "latchedOutput": true)", "", "").output_latched("s", "e"));
+  assert(!machine(R"(, "latchedOutput": true)", R"(, "latchedOutput": false)", "").output_latched("s", "e"));
+  assert(machine(R"(, "latchedOutput": false)", R"(, "latchedOutput": false)", R"(, "latchedOutput": true)").output_latched("s", "e"));
+  assert(!machine(R"(, "latchedOutput": true)", "", R"(, "latchedOutput": false)").output_latched("s", "e"));
+
+  // Single-shot: presented at 0, -1 from 1 on with no entry, presented again at 3.
+  {
+    PerceptualSpaceRuntime sim(16);
+    sim.add_machine(machine("", "", ""));
+    auto s0 = sim.process_immediate(fire);
+    assert(s0.perceptualSpace[10] == 1.0 && s0.perceptualSpace[11] == 0.0);
+    auto s1 = sim.process_immediate(quiet);
+    assert(s1.mergeBatch.empty());
+    assert(s1.perceptualSpace[10] == -1.0 && s1.perceptualSpace[11] == -1.0);
+    assert(osreAt(sim, 10) == -1.0 && osreAt(sim, 11) == -1.0);
+    auto s2 = sim.process_immediate(quiet);
+    assert(s2.perceptualSpace[10] == -1.0 && s2.perceptualSpace[11] == -1.0);
+    const auto isre = sim.isre_history();
+    for (const auto& c : isre.back().nonZero) assert(c.value != -1.0);
+    auto s3 = sim.process_immediate(fire);
+    assert(s3.perceptualSpace[10] == 1.0 && s3.perceptualSpace[11] == 0.0);
+    // A final event that matches on the next step keeps the cell.
+    auto s4 = sim.process_immediate(fire);
+    assert(s4.perceptualSpace[10] == 1.0);
+  }
+
+  // Latched: a hold entry re-presents the held values until reset.
+  {
+    PerceptualSpaceRuntime sim(16);
+    sim.add_machine(machine(R"(, "latchedOutput": true)", "", ""));
+    sim.process_immediate(fire);
+    auto s1 = sim.process_immediate(quiet);
+    assert(holds(s1) == 1 && s1.mergeBatch.size() == 1);
+    const auto& h = s1.mergeBatch.front();
+    assert(h.sequenceIds.empty() && h.provenance.empty() && h.values == Vector({1.0, 0.0}));
+    assert(s1.perceptualSpace[10] == 1.0 && s1.perceptualSpace[11] == 0.0);
+    auto s2 = sim.process_immediate(quiet);
+    assert(holds(s2) == 1 && s2.perceptualSpace[10] == 1.0);
+    sim.reset();
+    auto s3 = sim.process_immediate(quiet);
+    assert(holds(s3) == 0 && s3.perceptualSpace[10] == 0.0);
+  }
+
+  // The arbiter reads -1 as an abstention.
+  {
+    auto contribution = [](double v, const std::string& origin) {
+      Contribution c;
+      c.cell = 3; c.value = v; c.provider = "machine"; c.originId = origin; c.cesId = "s"; c.outputVectorId = "0";
+      return c;
+    };
+    std::optional<ArbitrationRecord> rec;
+    ArbitrationEntry minEntry;
+    minEntry.rule = "MIN";
+    assert(resolve_cell(3, 0, {contribution(-1.0, "a"), contribution(0.4, "b")}, &minEntry, rec) == 0.4);
+    assert(resolve_cell(3, 0, {contribution(-1.0, "a"), contribution(-1.0, "b")}, &minEntry, rec) == -1.0);
+  }
+}
+
 int main() {
   verify_instance_clock();
+  verify_latched_outputs();
   verify_dont_care_and_alphabet_fold();
   verify_transition_rule_is_the_parse_of_the_expression();
   verify_cell_read_and_comparator_names();

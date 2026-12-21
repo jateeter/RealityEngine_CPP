@@ -48,6 +48,17 @@ The Qdrant store (RealityEngine_CI#900) calls Qdrant through `http::request_json
 - **Failure:** Qdrant down or refusing is 503 on that request, never a boot
   failure.
 
+## Latched and single-shot outputs (RealityEngine_CI#1028 part 2)
+
+SURFACE_SPEC 1.6.3 "Latched and single-shot outputs". The loader reads
+`latchedOutput` on the machine, CES and event (`Machine::output_latched`,
+nearest wins, default single-shot). `apply_output_latches` in `run_phases`
+keeps `heldOutputs` per (machineId, region offset): a region a machine does not
+present into gets a `hold` merge entry when it holds a latched cell, and its
+unlatched cells are committed `-1` when no entry writes them. The arbiter reads
+`-1` as abstaining; the RE's ISRE and the PE's assembly read it as `0`. Reset
+and restore clear the held cells. `verify_latched_outputs` covers it.
+
 ## Building
 
 **Builds are controlled through `RealityEngine_CI`, not from here.** This repo is

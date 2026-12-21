@@ -1399,6 +1399,65 @@ bool PerceptualSpaceRuntime::set_output_merge_locked(const std::string& machineI
   it->second.outputMergeLocked = locked;
   return true;
 }
+bool Machine::output_latched(const std::string& sequenceId, const std::string& eventId) const {
+  auto s = sequences.find(sequenceId);
+  if (s != sequences.end()) {
+    const auto& events = s->second.event_map();
+    auto e = events.find(eventId);
+    if (e != events.end() && e->second.latchedOutput) return *e->second.latchedOutput;
+    if (s->second.latchedOutput) return *s->second.latchedOutput;
+  }
+  return latchedOutput.value_or(false);
+}
+
+std::vector<int> PerceptualSpaceRuntime::apply_output_latches(
+    SimulationStep& step, const std::map<std::pair<std::string, int>, std::vector<char>>& latchedWrites) {
+  // A presentation replaces what the region held: every cell it writes takes
+  // the presented value, latched when a latched final event wrote it.
+  std::set<std::pair<std::string, int>> presented;
+  for (const auto& op : step.mergeBatch) {
+    if (op.hold) continue;
+    const auto key = std::make_pair(op.machineId, op.region.offset);
+    presented.insert(key);
+    HeldRegion& h = heldOutputs[key];
+    h.machineName = op.machineName;
+    h.transformation = op.outputMergeTransformation;
+    h.region = op.region;
+    h.values = op.values;
+    h.latched.assign(op.values.size(), 0);
+    auto lw = latchedWrites.find(key);
+    for (size_t i = 0; i < op.values.size(); ++i)
+      if (op.values[i] != kDontCareSymbol && lw != latchedWrites.end() && i < lw->second.size())
+        h.latched[i] = lw->second[i];
+  }
+  // A region not presented now: latched cells hold, every other cell is -1.
+  std::vector<int> dontCare;
+  for (auto it = heldOutputs.begin(); it != heldOutputs.end();) {
+    if (!machines.count(it->first.first)) { it = heldOutputs.erase(it); continue; }
+    if (presented.count(it->first)) { ++it; continue; }
+    HeldRegion& h = it->second;
+    bool anyLatched = false;
+    for (size_t i = 0; i < h.values.size(); ++i) {
+      if (h.latched[i]) anyLatched = true;
+      else h.values[i] = kDontCareSymbol;
+    }
+    if (anyLatched) {
+      MergeOperation hold;
+      hold.region = h.region;
+      hold.machineId = it->first.first;
+      hold.machineName = h.machineName;
+      hold.outputMergeTransformation = h.transformation;
+      hold.values = h.values;
+      hold.hold = true;
+      step.mergeBatch.push_back(std::move(hold));
+    } else {
+      for (size_t i = 0; i < h.values.size(); ++i) dontCare.push_back(h.region.offset + static_cast<int>(i));
+    }
+    ++it;
+  }
+  return dontCare;
+}
+
 void PerceptualSpaceRuntime::reset() {
   running = false;
   space.reset();
@@ -1416,6 +1475,7 @@ void PerceptualSpaceRuntime::reset() {
   // trajectory histories are compared by it (RealityEngine_CI#148).
   immediateStepCount = 0;
   latchedEventBits.clear();
+  heldOutputs.clear();
   failSafe.reset_active();
   for (auto& [_, m] : machines) m.reset();
 }
@@ -1619,6 +1679,13 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
   // phaseDetail is on, decided once here for the whole step.
   stepPhaseActive = phaseDetail;
   if (stepPhaseActive) stepPhaseMark = std::chrono::steady_clock::now();
+  // A -1 the previous commit left in the space is a don't-care output cell,
+  // never an input: the ISRE reads it as 0 (SURFACE_SPEC 1.6.2, 1.6.3).
+  {
+    const Vector current = space.vector();
+    for (size_t i = 0; i < current.size(); ++i)
+      if (current[i] == kDontCareSymbol) space.set_cell(static_cast<int>(i), 0.0);
+  }
   TrajectoryEntry isre = sparse_trajectory(stepNumber, space.vector());
   TrajectoryEntry osre;
   tick_step_phase(0);  // B1: ISRE captured
@@ -1782,6 +1849,20 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
   // batch, so a machine whose fold refuses still fires its subscribers.
   std::vector<MachineFirings> stepFirings;
   stepFirings.reserve(results.size());
+  // Per (machine, region offset), the cells a latched final event wrote at
+  // this step (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+  std::map<std::pair<std::string, int>, std::vector<char>> latchedWrites;
+  auto noteLatched = [&](const Machine& m, const std::string& machineId, const RegionMapping& region,
+                         const auto& outputs) {
+    for (const auto& po : outputs) {
+      const std::string eventId = po.provenance.empty() ? std::string() : po.provenance.back();
+      if (!m.output_latched(po.sequenceId, eventId)) continue;
+      auto& cells = latchedWrites[{machineId, region.offset}];
+      if (cells.size() < po.values.size()) cells.resize(po.values.size(), 0);
+      for (size_t i = 0; i < po.values.size(); ++i)
+        if (po.values[i] != kDontCareSymbol) cells[i] = 1;
+    }
+  };
   for (auto& result : results) {
     // A bus-bound CES presents on its bus's output region, as an entry of its
     // own, folded under `or` (one output is itself), whether or not the
@@ -1810,6 +1891,7 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
       busOp.values = *folded;
       busOp.sequenceIds.assign(seqIds.begin(), seqIds.end());
       busOp.provenance = provenance;
+      noteLatched(mit->second, result.id, busOp.region, outs);
       step.mergeBatch.push_back(std::move(busOp));
     }
     // Presenting the machine's output is the Reality Engine's job and the last
@@ -2022,11 +2104,13 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
         if (marked) break;
       }
     }
+    if (machineIt != machines.end()) noteLatched(machineIt->second, op.machineId, op.region, result.pendingOutputs);
     {
       ScopedNs _(detail, phaseTimings.mergeOpNs);
       step.mergeBatch.push_back(std::move(op));
     }
   }
+  const std::vector<int> dontCareCells = apply_output_latches(step, latchedWrites);
 
   // Canonical merge ordering — by machineName then region.offset, both
   // corpus-declared (SURFACE_SPEC.md, "Merge batch").
@@ -2152,6 +2236,13 @@ SimulationStep PerceptualSpaceRuntime::run_phases(int stepNumber, std::optional<
     for (const auto& [cell, value] : resolved) {
       space.set_cell(cell, value);
       if (value != 0.0) osre.nonZero.push_back({cell, value});
+    }
+    // An unlatched cell no entry wrote at this step holds the don't-care
+    // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+    for (int cell : dontCareCells) {
+      if (cell < 0 || cell >= dim || fanIn[static_cast<size_t>(cell)] != 0) continue;
+      space.set_cell(cell, kDontCareSymbol);
+      osre.nonZero.push_back({cell, kDontCareSymbol});
     }
     apply_failsafe_on_commit(stepNumber, osre);
     osre.length = space.dimension();
@@ -2289,6 +2380,10 @@ std::set<std::string> PerceptualSpaceRuntime::restore_active_lists(
     const std::set<std::string>& machineNames,
     const std::map<std::string, std::vector<RestoreEntry>>& byMachine) {
   std::set<std::string> found;
+  // A restore clears the held output cells, as it clears the active lists
+  // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+  for (auto it = heldOutputs.begin(); it != heldOutputs.end();)
+    it = machineNames.count(it->second.machineName) ? heldOutputs.erase(it) : std::next(it);
   for (auto& [_, m] : machines) {
     if (!machineNames.count(m.name)) continue;
     found.insert(m.name);
@@ -2745,6 +2840,11 @@ Vector PerceptionEngine::assemble_vector(std::vector<FoldRecord>* folds) const {
       writer[static_cast<size_t>(s.region.offset + i)] = sp;
     }
   }
+  // A don't-care the RE committed (SURFACE_SPEC 1.6.3) never reaches the
+  // ISRE: a cell no source wrote presents 0, the value of a cell nothing
+  // asserts (1.6.2).
+  for (size_t c = 0; c < out.size(); ++c)
+    if (out[c] == kDontCareSymbol && !sourceWrote[c]) out[c] = 0.0;
   // A source on an OSRE cell is folded with the OSRE value rather than
   // replacing it: by the cell's declared arbitration rule where the registry
   // declares one -- PRECEDENCE takes the higher-ranked provider's value whole,
@@ -2756,6 +2856,8 @@ Vector PerceptionEngine::assemble_vector(std::vector<FoldRecord>* folds) const {
     const size_t c = static_cast<size_t>(cell);
     const double s = out[c];
     const double o = persistentVector[c];
+    // A don't-care OSRE cell abstains: the source's value stands (1.6.3).
+    if (o == kDontCareSymbol) continue;
     const SourceConfig& src = *writer[c];
     const std::string provider = source_provider(src);
     const ArbitrationEntry* entry = ArbitrationRegistry::instance().entry_for(cell);
@@ -3058,6 +3160,7 @@ Machine load_machine_from_json_string(const std::string& raw,
   if (m.at("matchAlgorithm").is_string()) machine.matchAlgorithm = comparator_from_declared(m.at("matchAlgorithm").as_string());
   for (const auto& w : comparator_warnings(name, m)) std::cerr << w << "\n";
   machine.outputMergeTransformation = outputMerge;
+  if (m.at("latchedOutput").is_bool()) machine.latchedOutput = m.at("latchedOutput").as_bool();
   if (m.at("metadata").is_object()) machine.metadata = m.at("metadata").object();
   // `mutation-bus` interconnections (SURFACE_SPEC "Re-deployment", #972).
   for (const auto& ic : m.at("metadata").at("interconnections").is_array()
@@ -3073,6 +3176,7 @@ Machine load_machine_from_json_string(const std::string& raw,
   for (const auto& sj : m.at("sequences").is_array() ? m.at("sequences").array() : Json::Array{}) {
     CriticalEventSequence seq(sj.at("name").as_string("unnamed"), sj.at("id").as_string(make_id("sequence")));
     if (sj.at("metadata").is_object()) seq.metadata = sj.at("metadata").object();
+    if (sj.at("latchedOutput").is_bool()) seq.latchedOutput = sj.at("latchedOutput").as_bool();
     // Lifecycle fields — same names as the AI runtime; absence is normal.
     if (sj.at("schemaVersion").is_string()) seq.schemaVersion = sj.at("schemaVersion").as_string();
     if (sj.at("deprecatedAt").is_string()) seq.deprecatedAt = sj.at("deprecatedAt").as_string();
@@ -3095,6 +3199,7 @@ Machine load_machine_from_json_string(const std::string& raw,
       RealityEvent rv(elems, vj.at("isInitial").as_bool(), vj.at("id").as_string(make_id("vector")));
       rv.matchAlgorithm = machine.matchAlgorithm;
       if (vj.at("metadata").is_object()) rv.metadata = vj.at("metadata").object();
+      if (vj.at("latchedOutput").is_bool()) rv.latchedOutput = vj.at("latchedOutput").as_bool();
       for (const auto& nid : vj.at("nextEventIds").is_array() ? vj.at("nextEventIds").array() : Json::Array{}) rv.add_next_vector(nid.as_string());
       for (const auto& oj : vj.at("outputEvents").is_array() ? vj.at("outputEvents").array() : Json::Array{}) {
         std::map<std::string, Json> meta;
@@ -3372,6 +3477,7 @@ Json to_json(const SimulationStep& step, bool includeMachineResults, bool includ
       // Filled by the server from the K-line tracker; [] with capture off.
       {"klines", Json::Array{}}
     };
+    if (op.hold) obj["hold"] = true;
     if (op.governance) obj["governance"] = to_json(*op.governance);
     if (op.deprecation) {
       Json::Object d{
