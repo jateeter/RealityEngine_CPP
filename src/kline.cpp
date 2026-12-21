@@ -1,4 +1,5 @@
 #include "reality/kline.hpp"
+#include "reality/snapshot.hpp"
 
 #include <openssl/evp.h>
 
@@ -250,7 +251,7 @@ void Store::load() {
 void Store::index_line(const std::string& raw, const std::string& segment, std::uint64_t offset, size_t line) {
   Json j = json::parse(raw);
   const std::string format = j.at("format").as_string();
-  if (format == "re-kline/1" || format == "re-kline/2" || format == "re-kline/3") {
+  if (format == "re-kline/1" || format == "re-kline/2" || format == "re-kline/3" || format == "re-kline/4") {
     Meta m;
     m.id = j.at("id").as_string();
     m.format = format;
@@ -323,7 +324,7 @@ void Store::append(const std::vector<Json>& lines, const std::string& fingerprin
   std::string format;
   for (const auto& l : lines) {
     const std::string f = l.at("format").as_string();
-    if (f == "re-kline/1" || f == "re-kline/2" || f == "re-kline/3") { format = f; break; }
+    if (f == "re-kline/1" || f == "re-kline/2" || f == "re-kline/3" || f == "re-kline/4") { format = f; break; }
   }
   Segment& seg = active_segment(fingerprint, commit, format);
   std::string bytes;
@@ -659,10 +660,21 @@ std::vector<std::string> Tracker::open_ids() const {
   return out;
 }
 
-void Tracker::set_baseline(const std::map<std::string, Machine>& running) {
+Json Tracker::held_at(const std::set<std::string>& machines, long step) const {
+  const std::vector<PerceptualSpaceRuntime::HeldSnapshot>* held = &baselineHeld_;
+  for (auto it = ring_.rbegin(); it != ring_.rend(); ++it)
+    if (it->step <= step) { held = &it->held; break; }
+  std::vector<PerceptualSpaceRuntime::HeldSnapshot> out;
+  for (const auto& e : *held) if (machines.count(e.machine)) out.push_back(e);
+  return snapshot::held_json(out);
+}
+
+void Tracker::set_baseline(const std::map<std::string, Machine>& running,
+                           const std::vector<PerceptualSpaceRuntime::HeldSnapshot>& held) {
   begin_if_pending();
   baseline_.clear();
   current_.clear();
+  baselineHeld_ = held;
   for (const auto& [_, m] : running) baseline_[m.name] = actives_of(m);
   baselineSet_ = true;
 }
@@ -727,6 +739,7 @@ void Tracker::on_step(const StepView& v) {
   rec.commit = v.commit;
   if (v.isre) rec.isre = *v.isre;
   if (v.osre) rec.osre = *v.osre;
+  if (v.held) rec.held = *v.held;
   for (const auto& op : sim.mergeBatch) if (!op.hold) rec.ops.push_back({op.machineName, op.region, op.values, op.sequenceIds});
   std::map<std::string, std::vector<ActiveEntry>> beforeOf;  // active(before k), per machine
   for (const auto& [name, m] : byName) {
@@ -792,6 +805,7 @@ void Tracker::on_step(const StepView& v) {
       kl.restOut = cells_in(r->osre, kl.output);
     }
     kl.focalActiveBefore = actives_json(active_at(name, k - 1));
+    kl.focalHeldBefore = held_at({name}, k - 1);
     return kl;
   };
 
@@ -1347,7 +1361,7 @@ void Tracker::append_splices(std::vector<Json>& lines, const Open& kj, const std
     auto domainJson = [](const std::string& d) { return d.empty() ? Json(nullptr) : Json(d); };
     const long long lamport = tick_();
     lines.push_back(Json::Object{
-      {"format", "re-kline/3"},
+      {"format", "re-kline/4"},
       {"id", instance_ + ":" + std::to_string(lamport)},
       {"kind", "splice"},
       {"corpus", Json::Object{{"algorithm", "sha256/resident-declared-v1"}, {"fingerprint", fingerprint_}}},
@@ -1376,6 +1390,7 @@ Json Tracker::build_record(const Open& k, const std::string& outcome, const Json
   std::vector<RegionMapping> inputs{k.input}, outputs{k.output};
   Json pairs = k.focalPairs;
   Json activeBefore = k.focalActiveBefore;
+  Json heldBefore = k.focalHeldBefore;
   Json activeAfter = Json::Array{};
   Json::Array shared;
   Json out = Json::Object{{"outputVector", nullptr}, {"mergedOutputVector", nullptr}};
@@ -1477,6 +1492,7 @@ Json Tracker::build_record(const Open& k, const std::string& outcome, const Json
     }
     activeBefore = actives_json(before);
     activeAfter = actives_json(after);
+    heldBefore = held_at(std::set<std::string>(scope.begin(), scope.end()), k.open.step - 1);
   } else {
     truncated = true;  // the ring did not survive: scope is the focal machine alone
   }
@@ -1495,7 +1511,7 @@ Json Tracker::build_record(const Open& k, const std::string& outcome, const Json
     return out;
   };
   Json rec = Json::Object{
-    {"format", "re-kline/3"},
+    {"format", "re-kline/4"},
     {"id", k.id},
     {"kind", k.kind},
     {"corpus", Json::Object{{"algorithm", "sha256/resident-declared-v1"}, {"fingerprint", fingerprint_}}},
@@ -1519,6 +1535,7 @@ Json Tracker::build_record(const Open& k, const std::string& outcome, const Json
     {"feedbackTruncated", truncated},
     {"sharedCells", shared},
     {"activeBefore", activeBefore},
+    {"heldBefore", heldBefore},
     {"activeAfter", activeAfter},
     {"pairs", pairs},
     {"outputs", out}};
@@ -1615,6 +1632,7 @@ void Tracker::on_reset() {
   persist_step(lines);
   ring_.clear();
   baseline_.clear();
+  baselineHeld_.clear();
   current_.clear();
   baselineSet_ = false;
   lastStep_ = -1;
@@ -1714,6 +1732,7 @@ Json Tracker::checkpoint_json() const {
       {"id", kl.id}, {"machine", kl.machine}, {"sequence", kl.sequence}, {"activator", kl.activator},
       {"open", kl.open.json()}, {"held", held}, {"path", path}, {"refusedBy", kl.refusedBy},
       {"focalPairs", kl.focalPairs}, {"focalActiveBefore", kl.focalActiveBefore},
+      {"focalHeldBefore", kl.focalHeldBefore},
       {"focalActiveAfter", actives_json(current_.count(kl.machine) ? current_.at(kl.machine) : std::vector<ActiveEntry>{})},
       {"input", Json::Object{{"offset", static_cast<double>(kl.input.offset)}, {"length", static_cast<double>(kl.input.length)}}},
       {"output", Json::Object{{"offset", static_cast<double>(kl.output.offset)}, {"length", static_cast<double>(kl.output.length)}}},
@@ -1765,6 +1784,8 @@ void Tracker::recover() {
       kl.episodes.push_back(e.as_string());
     kl.focalPairs = o.at("focalPairs");
     kl.focalActiveBefore = o.at("focalActiveBefore");
+    // A checkpoint written before re-kline/4 has none (#1134).
+    if (o.at("focalHeldBefore").is_array()) kl.focalHeldBefore = o.at("focalHeldBefore");
     // re-kline/2's window state; a re-kline-open/1 checkpoint has none.
     if (o.at("reason").is_string()) kl.reason = o.at("reason").as_string();
     if (o.at("continues").is_string()) kl.continues = o.at("continues").as_string();
@@ -1829,6 +1850,7 @@ void Tracker::trim_ring() {
   for (const auto& kl : open_) keepFrom = std::min(keepFrom, kl.open.step - 1);
   while (!ring_.empty() && ring_.front().step < keepFrom) {
     for (auto& [name, list] : ring_.front().changed) baseline_[name] = std::move(list);
+    baselineHeld_ = std::move(ring_.front().held);
     ring_.erase(ring_.begin());
   }
   // Closed K-lines are needed while their span is in the ring.
@@ -1927,7 +1949,8 @@ std::string Tracker::export_bundle(const std::set<std::string>& outcomes, long l
     segments.insert(m.segment);
   }
   const bool v1 = format == "re-kline/1";
-  const std::string bundle = v1 ? "re-kline-bundle/1" : format == "re-kline/2" ? "re-kline-bundle/2" : "re-kline-bundle/3";
+  const std::string bundle = v1 ? "re-kline-bundle/1" : format == "re-kline/2" ? "re-kline-bundle/2"
+                           : format == "re-kline/3" ? "re-kline-bundle/3" : "re-kline-bundle/4";
   Json::Object ctl{{"klineCapture", controls_.capture},
                    {"klineFeedbackHops", static_cast<double>(controls_.feedbackHops)},
                    {"klineStoreMaxBytes", static_cast<double>(controls_.storeMaxBytes)}};
