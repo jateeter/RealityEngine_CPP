@@ -1115,6 +1115,23 @@ private:
     std::vector<char> latched;
   };
   std::map<std::pair<std::string, int>, HeldRegion> heldOutputs;
+public:
+  // A snapshot keeps the held output cells and a restore re-instantiates them
+  // (SURFACE_SPEC "The snapshot body", `heldAfter`; RealityEngine_CI#1108).
+  // One entry per region a machine has presented into since the last reset,
+  // with its latched cells as absolute [cell, value] pairs; every other cell
+  // of the region holds -1.
+  struct HeldSnapshot {
+    std::string machine;
+    RegionMapping region;
+    std::vector<std::pair<int, double>> latched;
+  };
+  std::vector<HeldSnapshot> held_snapshot() const;
+  // Installs `held` for the machines in `machineNames` (their held cells are
+  // already cleared by restore_active_lists); entries naming a machine that
+  // is not resident are skipped.
+  void restore_held(const std::set<std::string>& machineNames, const std::vector<HeldSnapshot>& held);
+private:
   // Updates heldOutputs from this step's presenting entries and appends the
   // hold entries; returns the cells to commit -1 directly.
   std::vector<int> apply_output_latches(SimulationStep& step,

@@ -73,7 +73,8 @@ void Retention::on_reset(const std::map<std::string, Machine>&) {
 }
 
 void Retention::on_step(long step, const std::string& instance, long long lamport, const TrajectoryEntry* isre, const TrajectoryEntry* osre,
-                        const SimulationStep& sim, const std::map<std::string, Machine>& running, size_t limit) {
+                        const SimulationStep& sim, const std::map<std::string, Machine>& running, size_t limit,
+                        std::vector<PerceptualSpaceRuntime::HeldSnapshot> held) {
   if (steps_.empty() && !baseSet_) {
     base_.clear();
     for (const auto& [_, m] : running)
@@ -91,6 +92,7 @@ void Retention::on_step(long step, const std::string& instance, long long lampor
   if (osre) r.osre = *osre;
   for (const auto& op : sim.mergeBatch) if (!op.hold) r.ops.push_back({op.machineName, op.region, op.values, op.sequenceIds});
   r.after = actives(running);
+  r.heldAfter = std::move(held);
   steps_.push_back(std::move(r));
   // Keep historyLimit steps; the newest one leaving becomes the base for the next.
   while (steps_.size() > std::max<size_t>(1, limit)) {
@@ -118,7 +120,53 @@ std::optional<std::vector<kline::ActiveEntry>> Retention::before(long step) cons
   return std::nullopt;
 }
 
+Json held_json(const std::vector<PerceptualSpaceRuntime::HeldSnapshot>& held) {
+  std::vector<PerceptualSpaceRuntime::HeldSnapshot> list = held;
+  std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
+    if (a.machine != b.machine) return a.machine < b.machine;
+    return a.region.offset < b.region.offset;
+  });
+  Json::Array out;
+  for (const auto& e : list) {
+    auto cells = e.latched;
+    std::sort(cells.begin(), cells.end());
+    Json::Array latched;
+    for (const auto& [c, v] : cells) latched.push_back(Json::Array{static_cast<double>(c), v});
+    out.push_back(Json::Object{{"machine", e.machine},
+                               {"region", Json::Object{{"offset", static_cast<double>(e.region.offset)},
+                                                       {"length", static_cast<double>(e.region.length)}}},
+                               {"latched", latched}});
+  }
+  return out;
+}
+
+std::vector<PerceptualSpaceRuntime::HeldSnapshot> parse_held(const Json& heldAfter) {
+  std::vector<PerceptualSpaceRuntime::HeldSnapshot> out;
+  if (!heldAfter.is_array()) return out;
+  for (const auto& e : heldAfter.array()) {
+    if (!e.is_object() || !e.at("machine").is_string() || !e.at("region").is_object()) continue;
+    PerceptualSpaceRuntime::HeldSnapshot h;
+    h.machine = e.at("machine").as_string();
+    h.region.offset = static_cast<int>(e.at("region").at("offset").as_number());
+    h.region.length = static_cast<int>(e.at("region").at("length").as_number());
+    if (e.at("latched").is_array())
+      for (const auto& p : e.at("latched").array())
+        if (p.is_array() && p.array().size() == 2)
+          h.latched.emplace_back(static_cast<int>(p.array()[0].as_number()), p.array()[1].as_number());
+    out.push_back(std::move(h));
+  }
+  return out;
+}
+
 namespace {
+
+std::vector<PerceptualSpaceRuntime::HeldSnapshot> only_held(const std::vector<PerceptualSpaceRuntime::HeldSnapshot>& held,
+                                                            const std::optional<std::set<std::string>>& scope) {
+  if (!scope) return held;
+  std::vector<PerceptualSpaceRuntime::HeldSnapshot> out;
+  for (const auto& e : held) if (scope->count(e.machine)) out.push_back(e);
+  return out;
+}
 
 Json body_of(const CaptureRequest& req, Json kline, Json arbitration) {
   Json body = Json::Object{
@@ -243,6 +291,7 @@ std::optional<Json> capture(const Retention& r, const CaptureRequest& req, Error
       {"activeBefore", actives_json(only(*before, req.scope))},
       {"pairs", pairs},
       {"activeAfter", actives_json(only(r.at(to)->after, req.scope))},
+      {"heldAfter", held_json(only_held(r.at(to)->heldAfter, req.scope))},
       {"sharedCells", sharedJson}}, req.arbitration);
 }
 

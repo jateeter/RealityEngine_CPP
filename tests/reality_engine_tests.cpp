@@ -1613,6 +1613,39 @@ static void verify_latched_outputs() {
     assert(holds(s3) == 0 && s3.perceptualSpace[10] == 0.0);
   }
 
+  // A snapshot keeps the held cells and a restore re-instantiates them
+  // (`heldAfter`, RealityEngine_CI#1108): latched cells hold again, and an
+  // unlatched region is still committed -1.
+  {
+    PerceptualSpaceRuntime sim(16);
+    sim.add_machine(machine(R"(, "latchedOutput": true)", "", ""));
+    sim.process_immediate(fire);
+    const auto held = sim.held_snapshot();
+    assert(held.size() == 1 && held.front().machine == "L" && held.front().region.offset == 10);
+    assert(held.front().latched == (std::vector<std::pair<int, double>>{{10, 1.0}, {11, 0.0}}));
+    sim.reset();
+    assert(sim.held_snapshot().empty());
+    std::set<std::string> scope{"L"};
+    sim.restore_held(scope, held);
+    auto s1 = sim.process_immediate(quiet);
+    assert(holds(s1) == 1 && s1.perceptualSpace[10] == 1.0);
+    // Out of scope: nothing is installed.
+    sim.reset();
+    sim.restore_held({"other"}, held);
+    assert(sim.held_snapshot().empty());
+  }
+  {
+    PerceptualSpaceRuntime sim(16);
+    sim.add_machine(machine("", "", ""));
+    sim.process_immediate(fire);
+    const auto held = sim.held_snapshot();
+    assert(held.size() == 1 && held.front().latched.empty());
+    sim.reset();
+    sim.restore_held({"L"}, held);
+    auto s1 = sim.process_immediate(quiet);
+    assert(s1.mergeBatch.empty() && s1.perceptualSpace[10] == -1.0 && s1.perceptualSpace[11] == -1.0);
+  }
+
   // The arbiter reads -1 as an abstention.
   {
     auto contribution = [](double v, const std::string& origin) {

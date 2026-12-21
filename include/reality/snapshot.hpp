@@ -31,7 +31,15 @@ struct Retained {
   TrajectoryEntry isre, osre;
   std::vector<kline::Op> ops;
   std::vector<kline::ActiveEntry> after;
+  // The held output cells after the step (`heldAfter`, RealityEngine_CI#1108).
+  std::vector<PerceptualSpaceRuntime::HeldSnapshot> heldAfter;
 };
+
+// The canonical `heldAfter` JSON: one entry per held region, ordered by
+// (machine bytes, region offset), each {machine, region, latched: [[cell, value]]}.
+Json held_json(const std::vector<PerceptualSpaceRuntime::HeldSnapshot>& held);
+// A snapshot's `heldAfter`, parsed; absent or malformed entries are skipped.
+std::vector<PerceptualSpaceRuntime::HeldSnapshot> parse_held(const Json& heldAfter);
 
 // Every resident machine's active events, as active entries.
 std::vector<kline::ActiveEntry> actives(const std::map<std::string, Machine>& running);
@@ -52,7 +60,8 @@ public:
   // At boot and after a reset: the state the first retained step starts from.
   void on_reset(const std::map<std::string, Machine>& running);
   void on_step(long step, const std::string& instance, long long lamport, const TrajectoryEntry* isre, const TrajectoryEntry* osre,
-               const SimulationStep& sim, const std::map<std::string, Machine>& running, size_t limit);
+               const SimulationStep& sim, const std::map<std::string, Machine>& running, size_t limit,
+               std::vector<PerceptualSpaceRuntime::HeldSnapshot> held = {});
   // After any restore: nothing retained, the live list is the base of the next
   // step, and the restored snapshot is the restore point until that step.
   void restore(std::vector<kline::ActiveEntry> live, Json kline, Json arbitration);

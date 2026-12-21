@@ -25,12 +25,12 @@ This repo contains the C++20 Reality Engine and Perception Engine implementation
 ## Runtime snapshots (RealityEngine_CI#287)
 
 `src/snapshot.cpp` keeps, for every retained step (`historyLimit`), the active list after it,
-its contributions and its clock, whether or not K-line capture is on, and serves
+its held output cells, its contributions and its clock, whether or not K-line capture is on, and serves
 `POST /api/runtime/snapshot`, `GET /api/runtime/snapshots`,
 `GET`/`DELETE /api/runtime/snapshot/:id` and `POST /api/runtime/restore`
 (SURFACE_SPEC "K-lines and runtime snapshots"). A body is `re-snapshot/1`, its id
 the hex of its digest (JCS without the clocks' instance and lamport), so the same
-state has the same id on every runtime. Restore re-establishes the controls, the
+state has the same id on every runtime. Restore re-establishes the held output cells (`heldAfter`, #1108), the controls, the
 overrides and `activeAfter`; a corpus scope also replaces the history and the
 step count. A restore is a reset for K-line capture. `RE_SNAPSHOT_STORE` is
 `memory` (default), `file:<dir>`, `qdrant:<https url>` or `off` (503 on all six).
@@ -57,7 +57,9 @@ keeps `heldOutputs` per (machineId, region offset): a region a machine does not
 present into gets a `hold` merge entry when it holds a latched cell, and its
 unlatched cells are committed `-1` when no entry writes them. The arbiter reads
 `-1` as abstaining; the RE's ISRE and the PE's assembly read it as `0`. Reset
-and restore clear the held cells. `verify_latched_outputs` covers it.
+clears the held cells; a snapshot keeps them (`heldAfter`, `held_snapshot`) and a
+restore re-instantiates them (`restore_held`; SURFACE_SPEC 1.6.5,
+RealityEngine_CI#1108). `verify_latched_outputs` covers it.
 
 ## Building
 

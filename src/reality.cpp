@@ -1464,6 +1464,49 @@ std::vector<int> PerceptualSpaceRuntime::apply_output_latches(
   return dontCare;
 }
 
+std::vector<PerceptualSpaceRuntime::HeldSnapshot> PerceptualSpaceRuntime::held_snapshot() const {
+  std::vector<HeldSnapshot> out;
+  for (const auto& [key, h] : heldOutputs) {
+    if (!machines.count(key.first)) continue;
+    HeldSnapshot e;
+    e.machine = h.machineName;
+    e.region = h.region;
+    for (size_t i = 0; i < h.values.size() && i < h.latched.size(); ++i)
+      if (h.latched[i]) e.latched.emplace_back(h.region.offset + static_cast<int>(i), h.values[i]);
+    out.push_back(std::move(e));
+  }
+  // Ordered by (machine bytes, region offset): std::string compares bytes.
+  std::sort(out.begin(), out.end(), [](const HeldSnapshot& a, const HeldSnapshot& b) {
+    if (a.machine != b.machine) return a.machine < b.machine;
+    return a.region.offset < b.region.offset;
+  });
+  return out;
+}
+
+void PerceptualSpaceRuntime::restore_held(const std::set<std::string>& machineNames,
+                                          const std::vector<HeldSnapshot>& held) {
+  std::map<std::string, std::string> idOf;
+  for (const auto& [id, m] : machines) idOf[m.name] = id;
+  for (const auto& e : held) {
+    if (!machineNames.count(e.machine)) continue;
+    auto id = idOf.find(e.machine);
+    if (id == idOf.end() || e.region.length <= 0) continue;
+    HeldRegion h;
+    h.machineName = e.machine;
+    h.transformation = machines.at(id->second).outputMergeTransformation;
+    h.region = e.region;
+    h.values.assign(static_cast<size_t>(e.region.length), kDontCareSymbol);
+    h.latched.assign(static_cast<size_t>(e.region.length), 0);
+    for (const auto& [cell, value] : e.latched) {
+      const int i = cell - e.region.offset;
+      if (i < 0 || i >= e.region.length) continue;
+      h.values[static_cast<size_t>(i)] = value;
+      h.latched[static_cast<size_t>(i)] = 1;
+    }
+    heldOutputs[{id->second, e.region.offset}] = std::move(h);
+  }
+}
+
 void PerceptualSpaceRuntime::reset() {
   running = false;
   space.reset();
@@ -2386,8 +2429,9 @@ std::set<std::string> PerceptualSpaceRuntime::restore_active_lists(
     const std::set<std::string>& machineNames,
     const std::map<std::string, std::vector<RestoreEntry>>& byMachine) {
   std::set<std::string> found;
-  // A restore clears the held output cells, as it clears the active lists
-  // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+  // A restore replaces the scoped machines' held output cells, as it replaces
+  // their active lists: cleared here, re-instantiated from the snapshot's
+  // `heldAfter` by restore_held (SURFACE_SPEC 1.6.3; RealityEngine_CI#1108).
   for (auto it = heldOutputs.begin(); it != heldOutputs.end();)
     it = machineNames.count(it->second.machineName) ? heldOutputs.erase(it) : std::next(it);
   for (auto& [_, m] : machines) {

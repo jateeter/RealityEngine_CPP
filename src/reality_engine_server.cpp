@@ -165,7 +165,8 @@ public:
       if (step >= 0) {
         if (const SimulationStep* sim = spaceRuntime.committing_step())
           snapshotRetention.on_step(step, clock.instance(), lastCommit.lamport, spaceRuntime.last_isre(), spaceRuntime.last_osre(), *sim,
-                                    spaceRuntime.running_machines(), spaceRuntime.history_limit());
+                                    spaceRuntime.running_machines(), spaceRuntime.history_limit(),
+                                    spaceRuntime.held_snapshot());
       } else {
         snapshotRetention.on_reset(spaceRuntime.running_machines());
       }
@@ -2775,6 +2776,8 @@ private:
       byMachine[e.at("machine").as_string()].push_back(
           {e.at("sequence").as_string(), e.at("event").as_string(), e.at("justMatched").as_bool()});
     spaceRuntime.restore_active_lists(scope, byMachine);
+    // The held output cells come back with the active lists (#1108).
+    spaceRuntime.restore_held(scope, snapshot::parse_held(kl.at("heldAfter")));
     // Any restore is a retention boundary (#904): the next step starts from the
     // live list, and until it the restored snapshot is what a capture returns.
     snapshotRetention.restore(snapshot::actives(spaceRuntime.running_machines()), kl, snap.at("arbitration"));
