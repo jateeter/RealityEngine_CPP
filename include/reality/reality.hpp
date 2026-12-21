@@ -197,6 +197,12 @@ struct MatchResult {
   std::map<std::string, Json> metadata;
 };
 
+struct AssertedOutputMember {
+  std::string outputVectorId;
+  Vector vector;
+  std::vector<std::string> provenance;
+};
+
 struct OutputVector {
   std::string id;
   Vector vector;
@@ -208,6 +214,15 @@ struct OutputVector {
   // sides.  Empty when the asserter was an isInitial vector emitting on
   // first match (chain is just [vector.id]).
   std::vector<std::string> provenance;
+  // Non-empty on combined `machineOutput` values: every asserting member's
+  // corpus outputVectorId, vector, and provenance in canonical fold order
+  // (owner ruling 2026-12-20, RealityEngine_Machines#164 Reading 2).
+  std::vector<AssertedOutputMember> assertedOutputs;
+};
+
+struct EngineProcessOutput {
+  OutputVector machineOutput;
+  std::optional<Vector> mergedOutput;
 };
 
 struct SequenceResult {
@@ -255,6 +270,9 @@ public:
   bool isInitial = false;
   ComparatorType matchAlgorithm = ComparatorType::Gte;
   std::map<std::string, Json> metadata;
+  // `latchedOutput` as this final event declares it, unset when it does not
+  // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+  std::optional<bool> latchedOutput;
 
   RealityEvent() = default;
   RealityEvent(std::vector<VectorElement> elems, bool initial, std::string vectorId = make_id("vector"));
@@ -314,6 +332,8 @@ public:
   // instead of the machine's perceptualMapping (SURFACE_SPEC "Re-deployment",
   // RealityEngine_CI#972).
   std::string bus;
+  // `latchedOutput` as this CES declares it, unset when it does not (1.6.3).
+  std::optional<bool> latchedOutput;
 
   bool is_deprecated() const { return !deprecatedAt.empty(); }
   // Days elapsed since the sequence was deprecated (0 when not set or unparseable).
@@ -426,6 +446,11 @@ public:
   // busOutputRegion). Its notification cell is the `notification` one's.
   std::map<std::string, std::pair<RegionMapping, RegionMapping>> buses;
   std::string notificationBus;
+  // `latchedOutput` as the machine declares it, unset when it does not (1.6.3).
+  std::optional<bool> latchedOutput;
+  // Whether the output a final event presents is latched: the event's
+  // declaration, else its CES's, else the machine's, else single-shot.
+  bool output_latched(const std::string& sequenceId, const std::string& eventId) const;
 
   Machine(std::string machineName = "unnamed",
           std::string machineDescription = "",
@@ -598,6 +623,10 @@ struct MergeOperation {
   // (FOLD_PLACEMENT.md 3). std::nullopt when no contributor's fired output is
   // covered by a triggerConfig rule — paging is opt-in per (sequenceId, values).
   std::optional<PagingDecision> governance;
+  // A hold entry (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3):
+  // the latched cells a machine presented earlier and does not present now,
+  // -1 elsewhere. Carries no sequence, provenance or K-line; never an assertion.
+  bool hold = false;
   // Populated when ANY contributing sequence carries deprecatedAt — listeners
   // and dashboards use this to surface stale CESs without re-deriving from JSON.
   std::optional<DeprecationMark> deprecation;
@@ -848,7 +877,7 @@ public:
   // perceptualMapping.input — or a machine-space vector applied to every
   // machine unchanged (SURFACE_SPEC.md, "The input may be universal or
   // machine-space, and length says which"; RealityEngine_CI#267).
-  std::vector<OutputVector> process_across_machines(const Vector& input);
+  std::vector<EngineProcessOutput> process_across_machines(const Vector& input);
 
   // Drive ONE running machine, by id.
   //
@@ -1075,6 +1104,21 @@ private:
   // workflow milestones.  Same semantic as latchedEventBits in the AI
   // PerceptualSpaceRuntime.
   std::set<int> latchedEventBits;
+  // Output cells each machine has presented since the last reset, by
+  // (machineId, region offset) (SURFACE_SPEC "Latched and single-shot
+  // outputs", 1.6.3). A latched cell keeps its value; any other holds -1.
+  struct HeldRegion {
+    std::string machineName;
+    OutputMergeTransformation transformation = OutputMergeTransformation::Or;
+    RegionMapping region;
+    Vector values;
+    std::vector<char> latched;
+  };
+  std::map<std::pair<std::string, int>, HeldRegion> heldOutputs;
+  // Updates heldOutputs from this step's presenting entries and appends the
+  // hold entries; returns the cells to commit -1 directly.
+  std::vector<int> apply_output_latches(SimulationStep& step,
+                                        const std::map<std::pair<std::string, int>, std::vector<char>>& latchedWrites);
   struct FailSafeState {
     std::map<int, double> vector;
     std::vector<int> triggerCells;

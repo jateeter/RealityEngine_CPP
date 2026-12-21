@@ -28,7 +28,8 @@ std::string event(const std::string& id, std::vector<int> values, bool initial,
                   std::vector<std::string> next, bool output) {
   std::string els;
   for (size_t i = 0; i < values.size(); ++i)
-    els += (i ? "," : "") + std::string("{\"value\":") + std::to_string(values[i]) + ",\"threshold\":0.5}";
+    els += (i ? "," : "") + (values[i] == -1 ? std::string("{\"value\":-1}")  // don't care: no threshold
+                                             : std::string("{\"value\":") + std::to_string(values[i]) + ",\"threshold\":0.5}");
   std::string nx;
   for (size_t i = 0; i < next.size(); ++i) nx += (i ? "," : "") + std::string("\"") + next[i] + "\"";
   std::string out = output ? ",\"outputEvents\":[{\"id\":\"" + id + "-out\",\"vector\":[1,1]}]" : "";
@@ -48,7 +49,8 @@ std::string ev(const std::string& id, std::vector<int> values, bool initial, std
                std::vector<int> out = {}) {
   std::string els;
   for (size_t i = 0; i < values.size(); ++i)
-    els += (i ? "," : "") + std::string("{\"value\":") + std::to_string(values[i]) + ",\"threshold\":0.5}";
+    els += (i ? "," : "") + (values[i] == -1 ? std::string("{\"value\":-1}")  // don't care: no threshold
+                                             : std::string("{\"value\":") + std::to_string(values[i]) + ",\"threshold\":0.5}");
   std::string nx;
   for (size_t i = 0; i < next.size(); ++i) nx += (i ? "," : "") + std::string("\"") + next[i] + "\"";
   std::string ov;
@@ -106,7 +108,7 @@ struct Rig {
 
 Json find(const std::vector<Json>& recs, const std::string& machine, const std::string& outcome, long openStep) {
   for (const auto& r : recs)
-    if (r.at("focal").at("machine").as_string() == machine && r.at("outcome").as_string() == outcome &&
+    if (r.at("kind").as_string("") != "splice" && r.at("focal").at("machine").as_string() == machine && r.at("outcome").as_string() == outcome &&
         static_cast<long>(r.at("open").at("step").as_number()) == openStep)
       return r;
   return nullptr;
@@ -121,6 +123,21 @@ std::vector<std::string> path_of(const Json& r) {
     out.push_back(e);
   }
   return out;
+}
+
+// The splice from K-line `from` into K-line `into` (SURFACE_SPEC "Splices").
+Json find_splice(const std::vector<Json>& recs, const std::string& from, const std::string& into) {
+  for (const auto& r : recs)
+    if (r.at("kind").as_string("") == "splice" && r.at("splice").at("from").at("kline").as_string() == from &&
+        r.at("splice").at("into").at("kline").as_string() == into)
+      return r;
+  return nullptr;
+}
+
+size_t count_kind(const std::vector<Json>& recs, const std::string& kind) {
+  size_t n = 0;
+  for (const auto& r : recs) n += r.at("kind").as_string("") == kind;
+  return n;
 }
 
 Json find_reason(const std::vector<Json>& recs, const std::string& machine, const std::string& reason, long openStep) {
@@ -156,8 +173,8 @@ int main() {
     r.step({{0, 1}});              // 0: e0 departs
     r.step({{1, 1}});              // 1: e1
     r.step({{0, 1}, {1, 1}});      // 2: e2 completes
-    r.step({{0, 1}, {1, 1}});      // 3: sustain
-    r.step({});                    // 4: sustain ends
+    r.step({{0, 1}, {1, 1}});      // 3: nothing passed e2 Active: the sustain ends
+    r.step({});                    // 4: nothing
     r.step({{0, 1}});              // 5: departs again
     r.step({{0, 1}, {1, 1}});      // 6: e1 fails at element 0
     auto recs = r.records();
@@ -166,8 +183,10 @@ int main() {
     if (c.is_object()) {
       CHECK((path_of(c) == std::vector<std::string>{"e0@0", "e1@1", "e2@2"}), "its path is the episode");
       CHECK(static_cast<long>(c.at("close").at("step").as_number()) == 2, "it closes at the first final match");
-      CHECK(c.at("sustain").at("ended").as_bool() && static_cast<long>(c.at("sustain").at("through").as_number()) == 3,
-            "sustain runs through step 3 and ends");
+      // A matched event keeps nothing (RealityEngine_CI#1028): e2 is not
+      // Active at step 3, so its sustain is the completing step alone.
+      CHECK(c.at("sustain").at("ended").as_bool() && static_cast<long>(c.at("sustain").at("through").as_number()) == 2,
+            "the sustain is the completing step and ends at the next");
       CHECK(c.at("pairs").array().size() == 3, "one pair per step of the span");
       CHECK(c.at("difference").is_null() && c.at("reason").is_null(), "no difference, no reason");
     }
@@ -208,9 +227,9 @@ int main() {
                   d.opened[0].at("focal").at("sequence").as_string() == "lin" &&
                   num(d.opened[0].at("open").at("step")) == 0 &&
                   d.opened[0].at("open").at("reason").as_string() == "departure" &&
-                  d.opened[0].at("chain").as_string() == d.opened[0].at("id").as_string() &&
-                  d.opened[0].at("continues").is_null() && d.opened[0].at("fedBy").array().empty(),
-              "opened carries focal, open, chain, continues and fedBy");
+                  d.opened[0].at("continues").is_null() && !d.opened[0].object().count("chain") &&
+                  !d.opened[0].object().count("fedBy"),
+              "opened carries focal, open and continues; no chain or fedBy (re-kline/3)");
       }
     }
     r.step({{1, 1}});          // 1: e1
@@ -220,10 +239,11 @@ int main() {
     CHECK(d2.asserted.count({"Linear", "lin"}) == 1 && d2.closed.size() == 1 &&
               d2.asserted.at({"Linear", "lin"}) == d2.closed[0].at("id").as_string(),
           "the completed K-line asserted the step's output");
-    r.step({{0, 1}, {1, 1}});  // 3: sustain
-    CHECK(r.tracker.last_delta().asserted.count({"Linear", "lin"}) == 1, "a sustaining K-line still asserts");
-    r.step({});                // 4: sustain ends
+    r.step({{0, 1}, {1, 1}});  // 3: nothing passed e2 Active (RealityEngine_CI#1028)
+    CHECK(r.tracker.last_delta().asserted.count({"Linear", "lin"}) == 0, "nothing asserts once the final event is inactive");
     CHECK(r.tracker.last_delta().sustainEnded.size() == 1, "the sustain's end is in the delta");
+    r.step({});                // 4: nothing
+    CHECK(r.tracker.last_delta().sustainEnded.empty(), "a sustain ends once");
   }
 
   std::cout << "one-event: opens and completes on one step; consecutive matches are sustain\n";
@@ -267,20 +287,27 @@ int main() {
   std::cout << "merge: the younger K-line is subsumed by the older\n";
   {
     Rig r;
+    // Two open K-lines pass the same successor Active on one step: L1 on
+    // m0 m1 m1b, L2 on mY mZ. The older claims m2; the younger's claim is
+    // refused and, holding nothing, it is subsumed. A matched event keeps
+    // nothing (RealityEngine_CI#1028), so a merge is two paths reaching one
+    // event on the same step.
     r.add(machine("Merge", 6, 16, "mg",
-                  event("m0", {1, 0}, true, {"m1"}, false) + "," + event("m1", {1, 0}, false, {"m2"}, false) + "," +
-                      event("m2", {1, 0}, false, {}, true)));
-    // A failing event is cleared before successors are activated, so a merge
-    // needs the held successor to stay active: here L1's m2 matches (a final
-    // event stays active) on the step L2's m1 tries to activate it.
-    r.step({{6, 1}});  // 0: L1 holds m1
-    r.step({{6, 1}});  // 1: L1 -> m2; L2 departs holding m1
-    r.step({{6, 1}});  // 2: L1's m2 completes; L2's m1 -> m2 is refused: subsumed
+                  event("m0", {1, 0}, true, {"m1"}, false) + "," + event("m1", {0, 1}, false, {"m1b"}, false) + "," +
+                      event("m1b", {1, 1}, false, {"m2"}, false) + "," + event("mY", {0, 1}, true, {"mZ"}, false) + "," +
+                      event("mZ", {1, 1}, false, {"m2"}, false) + "," + event("m2", {1, 0}, false, {}, true)));
+    r.step({{6, 1}});           // 0: L1 departs on m0, holds m1
+    r.step({{7, 1}});           // 1: L1 -> m1b; L2 departs on mY, holds mZ
+    r.step({{6, 1}, {7, 1}});   // 2: L1's m1b and L2's mZ both pass m2 Active: L2 is subsumed
+    r.step({{6, 1}});           // 3: L1's m2 completes
     auto recs = r.records();
     Json older = find(recs, "Merge", "completed", 0);
     Json younger = find(recs, "Merge", "subsumed", 1);
-    CHECK(older.is_object(), "the older completes and keeps the event");
-    CHECK(younger.is_object(), "the younger is subsumed");
+    CHECK(older.is_object() && (path_of(older) == std::vector<std::string>{"m0@0", "m1@1", "m1b@2", "m2@3"}),
+          "the older completes and keeps the event");
+    CHECK(younger.is_object() && (path_of(younger) == std::vector<std::string>{"mY@1", "mZ@2"}) &&
+              num(younger.at("close").at("step")) == 2,
+          "the younger is subsumed on the step of the merge");
     if (older.is_object() && younger.is_object())
       CHECK(younger.at("subsumedBy").as_string() == older.at("id").as_string(), "subsumedBy names the older");
   }
@@ -299,7 +326,7 @@ int main() {
     CHECK(r.tracker.open_ids().empty(), "nothing is left open");
   }
 
-  std::cout << "re-kline/2: kind, opening, chain, window, interest\n";
+  std::cout << "re-kline/3: kind, opening, window, interest\n";
   {
     Rig r;
     r.add(machine("Linear", 0, 10, "lin",
@@ -310,13 +337,13 @@ int main() {
     r.step({{0, 1}, {1, 1}});
     auto recs = r.records();
     Json c = find(recs, "Linear", "completed", 0);
-    CHECK(c.is_object() && c.at("format").as_string() == "re-kline/2", "records are re-kline/2");
+    CHECK(c.is_object() && c.at("format").as_string() == "re-kline/3", "records are re-kline/3");
     if (c.is_object()) {
       CHECK(c.at("kind").as_string() == "episode" && c.at("open").at("reason").as_string() == "departure",
             "an episode that departed");
-      CHECK(c.at("chain").as_string() == c.at("id").as_string() && c.at("fedBy").array().empty() &&
-                c.at("continues").is_null() && c.at("episodes").array().empty(),
-            "a root of its own chain, fed by nothing, continuing nothing");
+      CHECK(!c.object().count("chain") && !c.object().count("fedBy") && c.at("continues").is_null() &&
+                c.at("episodes").array().empty(),
+            "no chain or fedBy, continuing nothing");
       CHECK(num(c.at("window").at("maxSpan")) == 256 && c.at("window").at("quietSteps").is_null(), "the default window");
       const Json& in = c.at("interest");
       CHECK(in.at("rest").is_null(), "no step before it: the rest is the zero pair");
@@ -386,14 +413,13 @@ int main() {
     CHECK(c.is_object() && c.at("outcome").as_string() == "completed", "the continuation completes the path");
     if (w.is_object() && c.is_object()) {
       CHECK(c.at("continues").as_string() == w.at("id").as_string(), "continues names it");
-      CHECK(c.at("chain").as_string() == w.at("chain").as_string(), "and keeps its chain (reading 10)");
       CHECK(jcs(c.at("activeBefore")) == jcs(w.at("activeAfter")), "contiguous: activeBefore is its activeAfter");
       CHECK(num(c.at("window").at("maxSpan")) == 100, "the continuation opened under the changed window");
       CHECK(num(c.at("interest").at("rest")) == 2, "its rest is the predecessor's close step (reading 2)");
     }
   }
 
-  std::cout << "chains: RS1 feeds RS2; RS2 feeds back into RS1\n";
+  std::cout << "splices: RS1 into RS2, and RS2 back into RS1 (RealityEngine_CI#1103)\n";
   {
     Rig r;
     r.add(machine_at("RS1", 0, 2, 2, 1, "rs1",
@@ -401,28 +427,114 @@ int main() {
                          ev("c", {0, 1}, false, {}, {0})));
     r.add(machine_at("RS2", 2, 1, 1, 1, "rs2", ev("a2", {1}, true, {"b2"}) + "," + ev("b2", {1}, false, {}, {1})));
     r.step({{0, 1}});          // 0: RS1 departs (X)
-    r.step({{0, 1}});          // 1: X's milestone writes cell 2
-    r.step({{0, 1}, {2, 1}});  // 2: RS2 departs (Y), fed by X: joins X's chain
-    r.step({{0, 1}, {2, 1}});  // 3: Y completes, writing cell 1, RS1's input
-    r.step({{0, 1}, {2, 1}});  // 4: Y fed RS1: X closes fed-back
-    r.step({{0, 1}, {2, 1}});  // 5: a feedback K-line on RS1
-    r.step({{1, 1}});          // 6: c completes it
+    r.step({{0, 1}});          // 1: X's milestone b writes cell 2 = 1
+    r.step({{0, 1}, {2, 1}});  // 2: RS2 departs on a2 (Y), which reads cell 2: X splices into Y
+    r.step({{0, 1}, {2, 1}});  // 3: Y completes on b2, writing cell 1 = 1, RS1's input
+    r.step({{1, 1}});          // 4: X's c reads cell 1: Y splices into X, and X completes
     auto recs = r.records();
-    Json x = find(recs, "RS1", "fed-back", 0);
+    Json x = find(recs, "RS1", "completed", 0);
     Json y = find(recs, "RS2", "completed", 2);
-    Json z = find_reason(recs, "RS1", "feedback", 5);
-    CHECK(x.is_object() && num(x.at("close").at("step")) == 4, "RS1's member closes fed-back at step 4");
-    CHECK(y.is_object(), "RS2's member completes");
+    CHECK(x.is_object() && num(x.at("close").at("step")) == 4, "RS1's K-line runs on and completes at step 4");
+    CHECK(y.is_object() && num(y.at("close").at("step")) == 3, "RS2's K-line completes at step 3");
+    for (const auto& rec : recs) {
+      CHECK(rec.at("outcome").as_string() != "fed-back", "nothing closes fed-back");
+      CHECK(rec.at("open").at("reason").as_string("") != "feedback", "nothing opens on feedback");
+    }
     if (x.is_object() && y.is_object()) {
-      CHECK(y.at("chain").as_string() == x.at("id").as_string(), "RS2's member joined RS1's chain");
-      CHECK(jcs(y.at("fedBy")) == "[\"" + x.at("id").as_string() + "\"]", "fed by RS1's member");
+      const std::string xi = x.at("id").as_string(), yi = y.at("id").as_string();
+      Json xy = find_splice(recs, xi, yi);
+      CHECK(xy.is_object(), "X splices into Y");
+      if (xy.is_object()) {
+        CHECK(xy.at("format").as_string() == "re-kline/3" && xy.at("outcome").as_string() == "completed",
+              "a re-kline/3 splice record with Y's outcome");
+        CHECK(num(xy.at("splice").at("step")) == 2 && jcs(xy.at("splice").at("cells")) == "[[2,1]]",
+              "at step 2, on cell 2 = 1: " + jcs(xy.at("splice")));
+        CHECK(num(xy.at("open").at("step")) == 0 && xy.at("open").at("reason").as_string() == "splice" &&
+                  num(xy.at("close").at("step")) == 3,
+              "it opens with X and closes with Y");
+        CHECK((path_of(xy) == std::vector<std::string>{"a@0", "b@1", "a2@2", "b2@3"}),
+              "X's path through step 1, then Y's from step 2");
+        CHECK(xy.at("focal").at("machine").as_string() == "RS2", "its focal is Y's");
+      }
+      Json yx = find_splice(recs, yi, xi);
+      CHECK(yx.is_object(), "Y splices back into X: feedback is another splice");
+      if (yx.is_object()) {
+        CHECK(num(yx.at("splice").at("step")) == 4 && jcs(yx.at("splice").at("cells")) == "[[1,1]]",
+              "at step 4, on cell 1 = 1: " + jcs(yx.at("splice")));
+        CHECK((path_of(yx) == std::vector<std::string>{"a2@2", "b2@3", "c@4"}), "Y's path, then X's c");
+        CHECK(num(yx.at("open").at("step")) == 2 && num(yx.at("close").at("step")) == 4,
+              "it opens with Y and closes with X");
+      }
+      // X kept its path: the splices mutated nothing.
+      CHECK(!x.object().count("splice") && !y.object().count("splice") && path_of(x).front() == "a@0" &&
+                path_of(x).back() == "c@4" && x.at("kind").as_string() == "episode",
+            "X's and Y's own records carry no splice: the splices mutated neither");
+      if (xy.is_object())
+        CHECK(xy.at("splice").at("change").as_string() == "machine" &&
+                  xy.at("splice").at("from").at("machine").as_string() == "RS1" &&
+                  xy.at("splice").at("from").at("sequence").as_string() == "rs1" &&
+                  xy.at("splice").at("into").at("machine").as_string() == "RS2" &&
+                  xy.at("splice").at("into").at("sequence").as_string() == "rs2" &&
+                  xy.at("splice").at("from").at("domain").is_null() && xy.at("splice").at("into").at("domain").is_null(),
+              "the splice point names the machine change: RS1/rs1 -> RS2/rs2, one (undeclared) domain");
     }
-    CHECK(z.is_object() && z.at("outcome").as_string() == "completed", "a feedback K-line opens on RS1 at step 5 and completes");
-    if (x.is_object() && y.is_object() && z.is_object()) {
-      CHECK(z.at("continues").as_string() == x.at("id").as_string(), "it carries RS1's member on");
-      CHECK(z.at("chain").as_string() == z.at("id").as_string(), "and roots a new chain");
-      CHECK(jcs(z.at("fedBy")) == "[\"" + y.at("id").as_string() + "\"]", "fed by RS2's member");
+    if (std::getenv("KLINE_DUMP"))
+      for (const auto& rec : recs) std::cerr << jcs(rec) << "\n";
+  }
+
+  std::cout << "splices: the machine change at the splice point (owner, 2026-12-20)\n";
+  {
+    // Two CESs of one machine: p writes cell 11, which q reads.
+    Rig r;
+    const std::string two =
+        "{\"version\":\"1.0.0\",\"machine\":{\"name\":\"Two\",\"description\":\"kline test\","
+        "\"metadata\":{\"domain\":\"alpha\"},\"arbiterRule\":\"PASSTHROUGH\",\"matchAlgorithm\":\"gte\","
+        "\"perceptualMapping\":{\"input\":{\"offset\":10,\"length\":2},\"output\":{\"offset\":11,\"length\":1}},"
+        "\"sequences\":[{\"id\":\"p\",\"name\":\"p\",\"events\":[" +
+        ev("p1", {1, -1}, true, {"p2"}) + "," + ev("p2", {1, -1}, false, {}, {1}) +
+        "]},{\"id\":\"q\",\"name\":\"q\",\"events\":[" + ev("q1", {-1, 1}, true, {"q2"}) + "," +
+        ev("q2", {-1, 1}, false, {}, {1}) + "]}]}}";
+    r.add(two);
+    r.step({{10, 1}});  // 0: p departs (P)
+    r.step({{10, 1}});  // 1: P completes on p2, writing cell 11
+    r.step({{11, 1}});  // 2: q departs on q1, which reads cell 11: P splices into Q
+    r.step({{11, 1}});  // 3: Q completes
+    auto recs = r.records();
+    Json pk = find(recs, "Two", "completed", 0);
+    Json qk = find(recs, "Two", "completed", 2);
+    Json sp = pk.is_object() && qk.is_object() ? find_splice(recs, pk.at("id").as_string(), qk.at("id").as_string()) : Json(nullptr);
+    CHECK(sp.is_object(), "a splice between two CESs of one machine");
+    if (sp.is_object()) {
+      const Json& m = sp.at("splice");
+      CHECK(m.at("change").as_string() == "sequence" && m.at("from").at("machine").as_string() == "Two" &&
+                m.at("from").at("sequence").as_string() == "p" && m.at("into").at("machine").as_string() == "Two" &&
+                m.at("into").at("sequence").as_string() == "q" && m.at("from").at("domain").as_string() == "alpha" &&
+                m.at("into").at("domain").as_string() == "alpha",
+            "change is sequence: Two/p -> Two/q in alpha: " + jcs(m));
+      CHECK((path_of(sp) == std::vector<std::string>{"p1@0", "p2@1", "q1@2", "q2@3"}), "P's path, then Q's");
     }
+  }
+  {
+    // Two machines in different domains: D1 writes cell 21, which D2 reads.
+    Rig r;
+    auto dom = [](std::string json, const std::string& d) {
+      const std::string at = "\"description\":\"kline test\",";
+      return json.replace(json.find(at), at.size(), at + "\"metadata\":{\"domain\":\"" + d + "\"},");
+    };
+    r.add(dom(machine_at("D1", 20, 1, 21, 1, "d1", ev("d1a", {1}, true, {"d1b"}) + "," + ev("d1b", {1}, false, {}, {1})), "alpha"));
+    r.add(dom(machine_at("D2", 21, 1, 22, 1, "d2", ev("d2a", {1}, true, {"d2b"}) + "," + ev("d2b", {1}, false, {}, {1})), "beta"));
+    r.step({{20, 1}});  // 0: D1 departs
+    r.step({{20, 1}});  // 1: D1 completes, writing cell 21
+    r.step({{21, 1}});  // 2: D2 departs on d2a, which reads cell 21
+    r.step({{21, 1}});  // 3: D2 completes
+    auto recs = r.records();
+    Json a = find(recs, "D1", "completed", 0);
+    Json b = find(recs, "D2", "completed", 2);
+    Json sp = a.is_object() && b.is_object() ? find_splice(recs, a.at("id").as_string(), b.at("id").as_string()) : Json(nullptr);
+    CHECK(sp.is_object() && sp.at("splice").at("change").as_string() == "domain" &&
+              sp.at("splice").at("from").at("domain").as_string() == "alpha" &&
+              sp.at("splice").at("into").at("domain").as_string() == "beta",
+          "change is domain: D1 in alpha -> D2 in beta");
   }
 
   std::cout << "self-feed is one member, one run\n";
@@ -438,11 +550,10 @@ int main() {
     r.step({});                // 4: s3 completes
     auto recs = r.records();
     Json c = find(recs, "Self", "completed", 0);
-    CHECK(c.is_object(), "it completes, never fed-back");
-    if (c.is_object()) {
+    CHECK(c.is_object(), "it completes");
+    if (c.is_object())
       CHECK((path_of(c) == std::vector<std::string>{"s1@0", "s2@1x3", "s3@4"}), "the held s2 is one run of three");
-      CHECK(c.at("fedBy").array().empty(), "self-feed is no feed");
-    }
+    CHECK(count_kind(recs, "splice") == 0, "self-feed never splices");
     CHECK(recs.size() == 1, "and no other K-line");
   }
 
@@ -562,7 +673,7 @@ int main() {
       std::string bundle = t.export_bundle({}, 0, {});
       auto nl = bundle.find('\n');
       Json header = json::parse(bundle.substr(0, nl));
-      CHECK(header.at("format").as_string() == "re-kline-bundle/2", "an export is a re-kline-bundle/2");
+      CHECK(header.at("format").as_string() == "re-kline-bundle/3", "an export is a re-kline-bundle/3");
       CHECK(num(header.at("controls").at("klineMaxSpan")) == 256, "its controls carry klineMaxSpan");
       CHECK(header.at("sha256").as_string() == kline::sha256_hex(bundle.substr(nl + 1)),
             "its sha256 covers the lines after the header");

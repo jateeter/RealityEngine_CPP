@@ -89,7 +89,7 @@ void Retention::on_step(long step, const std::string& instance, long long lampor
   r.lamport = lamport;
   if (isre) r.isre = *isre;
   if (osre) r.osre = *osre;
-  for (const auto& op : sim.mergeBatch) r.ops.push_back({op.machineName, op.region, op.values, op.sequenceIds});
+  for (const auto& op : sim.mergeBatch) if (!op.hold) r.ops.push_back({op.machineName, op.region, op.values, op.sequenceIds});
   r.after = actives(running);
   steps_.push_back(std::move(r));
   // Keep historyLimit steps; the newest one leaving becomes the base for the next.

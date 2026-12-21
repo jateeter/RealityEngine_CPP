@@ -48,6 +48,17 @@ The Qdrant store (RealityEngine_CI#900) calls Qdrant through `http::request_json
 - **Failure:** Qdrant down or refusing is 503 on that request, never a boot
   failure.
 
+## Latched and single-shot outputs (RealityEngine_CI#1028 part 2)
+
+SURFACE_SPEC 1.6.3 "Latched and single-shot outputs". The loader reads
+`latchedOutput` on the machine, CES and event (`Machine::output_latched`,
+nearest wins, default single-shot). `apply_output_latches` in `run_phases`
+keeps `heldOutputs` per (machineId, region offset): a region a machine does not
+present into gets a `hold` merge entry when it holds a latched cell, and its
+unlatched cells are committed `-1` when no entry writes them. The arbiter reads
+`-1` as abstaining; the RE's ISRE and the PE's assembly read it as `0`. Reset
+and restore clear the held cells. `verify_latched_outputs` covers it.
+
 ## Building
 
 **Builds are controlled through `RealityEngine_CI`, not from here.** This repo is
@@ -162,7 +173,7 @@ K-lines (RealityEngine_CI#603, #178) are captured in `src/kline.cpp`
 (`include/reality/kline.hpp`) at the step completion point, beside arbitration
 retention: the tracker observes each committed step's sequence results and the
 running machines' active events, never re-deriving the transition rule, and
-appends closed K-lines (`re-kline/2`, SURFACE_SPEC "Windows" phase 1 and its
+appends closed K-lines (`re-kline/3`, SURFACE_SPEC "Windows" phase 1 and its
 "Readings that pin the rules", RealityEngine_CI#911) and `sustain-end` events to the instance's
 store, `<INSTANCE_KLINE_DIR>/<uuid>/` (default the clock dir's sibling
 `klines/`), fsynced before the completion is published, with the open table
@@ -178,8 +189,10 @@ closes what the checkpoint holds first. The routes (`/api/klines`, `/open`,
 `bin/kline_tests` covers the boundaries and the store, and each window rule:
 the interest histogram, a loop and re-entry into an initial event, an `entry`
 after capture starts mid-drive (`set_baseline`, also called after a restore),
-`windowed` and its continuation, an RS1 -> RS2 chain with its `fed-back`
-close and `feedback` K-line, a self-feeding run, CES disjointness, and flow windows: a `quiescent` flow K-line
+`windowed` and its continuation, splices (RealityEngine_CI#1103: RS1 -> RS2
+and back, each a new `kind: "splice"` record naming the machine change, between
+two CESs of one machine and across domains; nothing closes `fed-back`), a
+self-feeding run, CES disjointness, and flow windows: a `quiescent` flow K-line
 with and without an episode, and a `windowed` one with its continuation. The
 loader refuses a machine whose CESs are not disjoint (`NotDisjoint`): boot
 logs and skips it, and the POST routes answer 422.

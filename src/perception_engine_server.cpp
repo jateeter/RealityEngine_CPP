@@ -4380,7 +4380,7 @@ private:
       if (!chosen.count(o.at("id").as_string())) continue;  // not framed unless selected at its open (frameSelect)
       Json kline = Json::Object{{"id", o.at("id")}, {"instance", instance},
                                 {"focal", Json::Object{{"machine", machine}, {"machineId", machine_id_of(machine)}, {"sequence", sequence}}},
-                                {"open", o.at("open")}, {"chain", o.at("chain")}, {"continues", o.at("continues")}, {"fedBy", o.at("fedBy")}};
+                                {"open", o.at("open")}, {"continues", o.at("continues")}};
       if (role == "delegate") {
         { std::lock_guard<std::mutex> lock(starterMutex); delegatedKlines.insert(o.at("id").as_string()); }
         delegate("opened", fk, kline, stepNumber, oracleId);
@@ -4837,6 +4837,8 @@ private:
     if (!mergeBatch.is_array()) return summary;
 
     for (const auto& op : mergeBatch.array()) {
+      // A hold entry asserts nothing, so it dispatches nothing (1.6.3).
+      if (op.at("hold").as_bool()) continue;
       ++summary.mergeOps;
       if (!op.at("governance").is_object()) {
         ++summary.droppedNoGovernance;

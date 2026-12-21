@@ -1341,6 +1341,108 @@ static void verify_clone_space() {
 }
 
 
+// The transition rule (RealityEngine_CI#1028, MACHINE_CONCEPT §1; owner,
+// 2026-12-20). Each CES is a regular expression and the Active attribute is a
+// parse of it: initial events are always Active, so a word may start at any
+// step, and a final event presents at step t exactly when the run of ISREs
+// ending at t is a word. A matched event keeps nothing; the next Active set is
+// the initial events plus every follower of every matched event, its own
+// self-loop included. Letters are two-cell vectors under equals:
+// a = (1, 0), b = (0, 1), c = (1, 1).
+namespace rule {
+struct Ev { std::string id; char letter; bool initial, final; std::vector<std::string> next; };
+Vector letter(char l) { return l == 'a' ? Vector{1, 0} : l == 'b' ? Vector{0, 1} : Vector{1, 1}; }
+Machine machine(const std::vector<Ev>& events) {
+  std::string evs;
+  for (const auto& e : events) {
+    const Vector l = letter(e.letter);
+    std::string next;
+    for (const auto& n : e.next) next += (next.empty() ? "\"" : ",\"") + n + "\"";
+    evs += std::string(evs.empty() ? "" : ",") + "{\"id\":\"" + e.id + "\",\"isInitial\":" + (e.initial ? "true" : "false") +
+           ",\"elements\":[{\"value\":" + (l[0] > 0 ? "1" : "0") + "},{\"value\":" + (l[1] > 0 ? "1" : "0") + "}]" +
+           ",\"nextEventIds\":[" + next + "]" +
+           (e.final ? ",\"outputEvents\":[{\"id\":\"" + e.id + "-out\",\"vector\":[1]}]" : "") + "}";
+  }
+  return load_machine_from_json_string(
+      R"({"version": "1.0.0", "machine": {"name": "Rule", "matchAlgorithm": "equals", "arbiterRule": "passthrough",
+          "perceptualMapping": {"input": {"offset": 0, "length": 2}, "output": {"offset": 2, "length": 1}},
+          "sequences": [{"id": "s", "events": [)" + evs + "]}]}}",
+      "machine-rule");
+}
+std::vector<int> presentations(const std::vector<Ev>& events, const std::string& series) {
+  Machine m = machine(events);
+  std::vector<int> got;
+  for (size_t i = 0; i < series.size(); ++i) {
+    auto r = m.process_input(letter(series[i]));
+    if (!r.sequenceResults.at("s").assertedOutputs.empty()) got.push_back(static_cast<int>(i) + 1);
+  }
+  return got;
+}
+}  // namespace rule
+
+static void verify_transition_rule_is_the_parse_of_the_expression() {
+  using rule::Ev;
+  // c*(a+b)*c: words c, cc, cac, cbc, caac, ...; a lone c is a word, so the
+  // final c is initial as well.
+  const std::vector<Ev> cStarABStarC{{"e1", 'c', true, false, {"e1", "e2", "e3", "e4"}},
+                                     {"e2", 'a', false, false, {"e2", "e3", "e4"}},
+                                     {"e3", 'b', false, false, {"e2", "e3", "e4"}},
+                                     {"e4", 'c', true, true, {}}};
+  const std::vector<Ev> cABc{{"e1", 'c', true, false, {"e2", "e3"}},
+                             {"e2", 'a', false, false, {"e4"}},
+                             {"e3", 'b', false, false, {"e4"}},
+                             {"e4", 'c', false, true, {}}};
+  const std::vector<Ev> ccc{{"e1", 'c', true, false, {"e2"}}, {"e2", 'c', false, false, {"e3"}}, {"e3", 'c', false, true, {}}};
+  const std::vector<Ev> cStar{{"e1", 'c', true, true, {"e1"}}};
+  const std::vector<Ev> abPlus{{"a", 'a', true, false, {"b"}}, {"b", 'b', false, true, {"b"}}};
+  // (a+b)+c: the RealityEngine_CI#1028 probe CES (written there as (a+b)*c).
+  const std::vector<Ev> abPlusC{{"a", 'a', true, false, {"a", "b", "c"}},
+                                {"b", 'b', true, false, {"a", "b", "c"}},
+                                {"c", 'c', false, true, {}}};
+  struct Case { const char* name; const std::vector<Ev>* ces; const char* series; std::vector<int> want; };
+  const std::vector<Case> cases{
+      {"c*(a+b)*c <c>", &cStarABStarC, "c", {1}},
+      {"c*(a+b)*c <c,c,c>", &cStarABStarC, "ccc", {1, 2, 3}},
+      {"c*(a+b)*c <c,a,c>", &cStarABStarC, "cac", {1, 3}},
+      {"c*(a+b)*c <c,a,b,c>", &cStarABStarC, "cabc", {1, 4}},
+      {"c*(a+b)*c <a,c>", &cStarABStarC, "ac", {2}},
+      {"c(a+b)c <c,c,c>", &cABc, "ccc", {}},
+      {"c(a+b)c <c,a,c>", &cABc, "cac", {3}},
+      {"c(a+b)c <c,b,c>", &cABc, "cbc", {3}},
+      {"ccc <c,c>", &ccc, "cc", {}},
+      {"ccc <c,c,c>", &ccc, "ccc", {3}},
+      {"ccc <c,c,a,c>", &ccc, "ccac", {}},
+      {"c* <c>", &cStar, "c", {1}},
+      {"c* <c,c,c>", &cStar, "ccc", {1, 2, 3}},
+      {"ab+ <a,b,b>", &abPlus, "abb", {2, 3}},
+      {"ab+ <a,b,a,b>", &abPlus, "abab", {2, 4}},
+      {"(a+b)+c <a,c,c>", &abPlusC, "acc", {2}},
+      {"(a+b)+c <a,c,a,c>", &abPlusC, "acac", {2, 4}},
+  };
+  for (const auto& c : cases) {
+    const auto got = rule::presentations(*c.ces, c.series);
+    if (got != c.want) {
+      std::cerr << "transition rule: " << c.name << ": presented at";
+      for (int g : got) std::cerr << " " << g;
+      std::cerr << "\n";
+    }
+    assert(got == c.want);
+  }
+  // A matched final event is inactive at the next step unless a matched event
+  // passed it Active; a matched non-initial event without followers likewise;
+  // a final event that does not match presents nothing and passes nothing on.
+  Machine m = rule::machine({{"a", 'a', true, false, {"b", "d"}}, {"b", 'b', false, true, {}}, {"d", 'b', false, false, {}}});
+  m.process_input(rule::letter('a'));
+  auto r = m.process_input(rule::letter('b'));
+  assert((r.sequenceResults.at("s").matchedVectors == std::vector<std::string>{"b", "d"}));
+  r = m.process_input(rule::letter('b'));
+  assert(r.sequenceResults.at("s").matchedVectors.empty());
+  m.process_input(rule::letter('a'));
+  r = m.process_input(rule::letter('c'));
+  assert(r.sequenceResults.at("s").assertedOutputs.empty() && r.sequenceResults.at("s").activatedVectors.empty());
+  std::cout << "  ✓ the transition rule is the parse of the expression (#248)\n";
+}
+
 // SURFACE_SPEC "A machine's alphabets" (RealityEngine_CI#1029): {"value": -1}
 // accepts every input cell before any comparator; misuse is refused like a
 // machine that is not disjoint. FOLD_PLACEMENT.md: a chain fold reads each
@@ -1440,9 +1542,97 @@ static void verify_cell_read_and_comparator_names() {
   assert(g.sequence_map().at("s").all_vectors()[0].match({0.7}).matched);
 }
 
+// Latched and single-shot outputs (SURFACE_SPEC 1.6.3, RealityEngine_CI#1028
+// part 2). latchedOutput on the event, CES or machine, nearest wins; declared
+// nowhere, single-shot. A single-shot cell goes to -1 the step after it is
+// presented and stays there; a latched one holds through a hold entry.
+static void verify_latched_outputs() {
+  auto machine = [](const std::string& machineLatch, const std::string& seqLatch, const std::string& eventLatch) {
+    return load_machine_from_json_string(
+        R"({"version": "1.0.0", "machine": {"name": "L")" + machineLatch +
+        R"(, "perceptualMapping": {"input": {"offset": 0, "length": 1}, "output": {"offset": 10, "length": 2}},
+            "sequences": [{"id": "s")" + seqLatch + R"(, "events": [{"id": "e", "isInitial": true)" + eventLatch +
+        R"(, "elements": [{"value": 1}], "outputEvents": [{"id": "o", "vector": [1, 0]}]}]}]}})",
+        "machine-l");
+  };
+  Vector fire(16, 0.0), quiet(16, 0.0);
+  fire[0] = 1.0;
+  auto holds = [](const SimulationStep& st) {
+    int n = 0;
+    for (const auto& op : st.mergeBatch) if (op.hold) ++n;
+    return n;
+  };
+  auto osreAt = [](const PerceptualSpaceRuntime& sim, int cell) {
+    const auto history = sim.osre_history();
+    for (const auto& c : history.back().nonZero) if (c.index == cell) return c.value;
+    return 0.0;
+  };
+
+  // The resolution order.
+  assert(!machine("", "", "").output_latched("s", "e"));
+  assert(machine(R"(, "latchedOutput": true)", "", "").output_latched("s", "e"));
+  assert(!machine(R"(, "latchedOutput": true)", R"(, "latchedOutput": false)", "").output_latched("s", "e"));
+  assert(machine(R"(, "latchedOutput": false)", R"(, "latchedOutput": false)", R"(, "latchedOutput": true)").output_latched("s", "e"));
+  assert(!machine(R"(, "latchedOutput": true)", "", R"(, "latchedOutput": false)").output_latched("s", "e"));
+
+  // Single-shot: presented at 0, -1 from 1 on with no entry, presented again at 3.
+  {
+    PerceptualSpaceRuntime sim(16);
+    sim.add_machine(machine("", "", ""));
+    auto s0 = sim.process_immediate(fire);
+    assert(s0.perceptualSpace[10] == 1.0 && s0.perceptualSpace[11] == 0.0);
+    auto s1 = sim.process_immediate(quiet);
+    assert(s1.mergeBatch.empty());
+    assert(s1.perceptualSpace[10] == -1.0 && s1.perceptualSpace[11] == -1.0);
+    assert(osreAt(sim, 10) == -1.0 && osreAt(sim, 11) == -1.0);
+    auto s2 = sim.process_immediate(quiet);
+    assert(s2.perceptualSpace[10] == -1.0 && s2.perceptualSpace[11] == -1.0);
+    const auto isre = sim.isre_history();
+    for (const auto& c : isre.back().nonZero) assert(c.value != -1.0);
+    auto s3 = sim.process_immediate(fire);
+    assert(s3.perceptualSpace[10] == 1.0 && s3.perceptualSpace[11] == 0.0);
+    // A final event that matches on the next step keeps the cell.
+    auto s4 = sim.process_immediate(fire);
+    assert(s4.perceptualSpace[10] == 1.0);
+  }
+
+  // Latched: a hold entry re-presents the held values until reset.
+  {
+    PerceptualSpaceRuntime sim(16);
+    sim.add_machine(machine(R"(, "latchedOutput": true)", "", ""));
+    sim.process_immediate(fire);
+    auto s1 = sim.process_immediate(quiet);
+    assert(holds(s1) == 1 && s1.mergeBatch.size() == 1);
+    const auto& h = s1.mergeBatch.front();
+    assert(h.sequenceIds.empty() && h.provenance.empty() && h.values == Vector({1.0, 0.0}));
+    assert(s1.perceptualSpace[10] == 1.0 && s1.perceptualSpace[11] == 0.0);
+    auto s2 = sim.process_immediate(quiet);
+    assert(holds(s2) == 1 && s2.perceptualSpace[10] == 1.0);
+    sim.reset();
+    auto s3 = sim.process_immediate(quiet);
+    assert(holds(s3) == 0 && s3.perceptualSpace[10] == 0.0);
+  }
+
+  // The arbiter reads -1 as an abstention.
+  {
+    auto contribution = [](double v, const std::string& origin) {
+      Contribution c;
+      c.cell = 3; c.value = v; c.provider = "machine"; c.originId = origin; c.cesId = "s"; c.outputVectorId = "0";
+      return c;
+    };
+    std::optional<ArbitrationRecord> rec;
+    ArbitrationEntry minEntry;
+    minEntry.rule = "MIN";
+    assert(resolve_cell(3, 0, {contribution(-1.0, "a"), contribution(0.4, "b")}, &minEntry, rec) == 0.4);
+    assert(resolve_cell(3, 0, {contribution(-1.0, "a"), contribution(-1.0, "b")}, &minEntry, rec) == -1.0);
+  }
+}
+
 int main() {
   verify_instance_clock();
+  verify_latched_outputs();
   verify_dont_care_and_alphabet_fold();
+  verify_transition_rule_is_the_parse_of_the_expression();
   verify_cell_read_and_comparator_names();
   verify_clone_space();
   verify_fold_declared_rule();
@@ -1949,6 +2139,20 @@ int main() {
       std::set<std::string> keys;
       for (const auto& [k, _] : r.machineOutput->metadata) keys.insert(k);
       assert((keys == std::set<std::string>{"arbiter", "combinedFrom", "sources"}));
+    }
+
+    // Owner ruling 2026-12-20 (RealityEngine_Machines#164 Reading 2):
+    // machineOutput carries the full set of asserting members in canonical fold
+    // order, without adding keys to metadata.
+    assert(r.machineOutput->assertedOutputs.size() == 2);
+    assert((r.machineOutput->assertedOutputs[0].vector == Vector{1.0, 0.0}));
+    assert((r.machineOutput->assertedOutputs[1].vector == Vector{0.0, 1.0}));
+    {
+      Json moJson = to_json(*r.machineOutput);
+      const auto& ao = moJson.at("assertedOutputs").array();
+      assert(ao.size() == 2);
+      assert(ao[0].at("outputVectorId").as_string() == r.machineOutput->assertedOutputs[0].outputVectorId);
+      assert(ao[1].at("outputVectorId").as_string() == r.machineOutput->assertedOutputs[1].outputVectorId);
     }
 
     // A single contributor folds to itself, so the two agree — the case that

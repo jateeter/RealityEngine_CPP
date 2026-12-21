@@ -366,7 +366,6 @@ public:
       f.sequence = q("sequence");
       f.kind = q("kind");
       f.openReason = q("openReason");
-      f.chain = q("chain");
       klines->begin_if_pending();
       return ok(klines->list(f, since, static_cast<int>(limit)));
     });
@@ -1084,7 +1083,11 @@ public:
       // asks for and the serial loop did not: one atomic collection of the
       // machine set, and machine-level parallelism over it.
       std::lock_guard<std::mutex> lock(spaceRuntimeMutex);
-      for (auto& out : spaceRuntime.process_across_machines(vec)) outputs.push_back(to_json(out));
+      for (auto& item : spaceRuntime.process_across_machines(vec)) {
+        auto jsonVal = to_json(item.machineOutput);
+        jsonVal.object()["mergedOutput"] = item.mergedOutput ? Json(json::numbers(*item.mergedOutput)) : Json(nullptr);
+        outputs.push_back(std::move(jsonVal));
+      }
       auto result = Json::Object{{"inputEvent", json::numbers(vec)}, {"timestamp", static_cast<double>(now_ms())}, {"outputs", outputs}};
       record_engine_history(Json::Object{{"type", "engine-process"}, {"result", result}});
       return ok(Json::Object{{"result", result}});
@@ -2312,6 +2315,8 @@ private:
     if (!mergeBatch.is_array()) return;
     for (auto& operation : mergeBatch.array()) {
       if (!operation.is_object()) continue;
+      // A hold entry carries -1, which no packing encodes (1.6.3).
+      if (operation.at("hold").as_bool()) continue;
       const int bits = bits_per_element_for_machine(operation.at("machineId").as_string());
       const Vector values = json::to_numbers(operation.at("values"));
       Json::Object packed{

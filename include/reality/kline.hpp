@@ -64,9 +64,10 @@ struct Controls {
   int quietSteps = 3;
 };
 
-// GET /api/klines filters (re-kline/2 adds kind, openReason and chain).
+// GET /api/klines filters (re-kline/2 added kind and openReason; re-kline/3
+// retired chain, RealityEngine_CI#1103).
 struct ListFilter {
-  std::optional<std::string> outcome, machine, sequence, kind, openReason, chain;
+  std::optional<std::string> outcome, machine, sequence, kind, openReason;
 };
 
 // One machine's operation in a step's mergeBatch, by corpus name.
@@ -126,10 +127,9 @@ public:
     std::string machine;
     std::string sequence;
     std::string outcome;
-    std::string format;      // re-kline/1 or re-kline/2
-    std::string kind = "episode";
+    std::string format;      // re-kline/1, /2 or /3
+    std::string kind = "episode";  // episode | flow | splice
     std::string openReason = "departure";
-    std::string chain;       // the chain root's id (a /1 record: its own)
     long long closeCommit = 0;
     long closeStep = 0;
     long openStep = 0;
@@ -287,6 +287,21 @@ private:
     bool milestone = false;
     Json outputs = Json::Array{};
   };
+  // A K-line that asserted at the previous step: what a splice from it needs.
+  struct Asserter {
+    Stamp open;
+    std::vector<PathEntry> path;
+  };
+  // K_i spliced into K_j at `step` on `cells`: K_i's open and its path through
+  // step - 1 are kept, since K_i may close before K_j does.
+  struct Splice {
+    std::string from;
+    std::string fromMachine, fromSequence, fromDomain;  // K_i's CES and its domain
+    long step = 0;
+    std::map<int, double> cells;
+    Stamp fromOpen;
+    std::vector<PathEntry> prefix;
+  };
   struct Open {
     std::string id;          // assigned when its open boundary ticks
     std::string machine, sequence;
@@ -295,11 +310,12 @@ private:
     int quietSteps = 3;                // a flow K-line's window
     int quiet = 0;                     // consecutive quiet steps (reading 17)
     std::vector<std::string> episodes; // a flow K-line's episodes (reading 19)
-    std::string reason = "departure";  // departure | entry | continuation | feedback
+    std::string reason = "departure";  // departure | entry | continuation
     int rank = 3;            // processing order on its open step (reading 12)
-    std::string continues;   // a continuation's or feedback K-line's predecessor
-    std::string chain;       // its chain's root id; empty: it roots its own
-    std::vector<std::string> fedBy;
+    std::string continues;   // a continuation's predecessor
+    // The K-lines spliced into this one, each at the first step it qualified
+    // (SURFACE_SPEC "Splices", RealityEngine_CI#1103): written when it closes.
+    std::vector<Splice> spliced;
     int maxSpan = 256;       // the window it opened under
     // Interest: the rest reference and the histogram (readings 1 and 2).
     long rest = -1;          // -1: null, the zero pair
@@ -319,21 +335,12 @@ private:
     std::string id, machine, sequence, event;
     long through = 0;
   };
-  // A continuation or feedback K-line, opened at the start of the next step
-  // holding what its predecessor held (reading 3).
+  // A continuation, opened at the start of the next step holding what its
+  // predecessor held (reading 3).
   struct Carry {
     std::string kind = "episode";
-    std::string machine, sequence, reason, continues, chain;
+    std::string machine, sequence, reason, continues;
     std::set<std::string> held;
-    std::vector<std::string> fedBy;
-  };
-  // A chain of K-lines across machines (SURFACE_SPEC "K-lines span machines").
-  struct Chain {
-    std::string root;
-    long rootOpenStep = 0;
-    std::set<std::pair<std::string, std::string>> ces;  // (machine, sequence)
-    std::set<std::string> machines;
-    std::set<std::pair<std::string, std::string>> edges;  // machine feeds machine
   };
   struct Closed {  // what a contributor search needs of a recently closed K-line
     std::string machine, sequence;
@@ -369,8 +376,8 @@ private:
   std::vector<Open> open_;
   std::vector<Sustain> sustain_;
   std::vector<Carry> carries_;
-  std::map<std::string, Chain> chains_;        // by root id
-  std::map<std::string, std::string> memberOf_;  // K-line id -> chain root
+  std::map<std::string, Asserter> asserters_;
+  std::map<std::string, std::string> domains_;  // machine name -> metadata.domain ("" undeclared)  // K-line id -> what it was at lastStep_
   bool baselineSet_ = false;
   // Each machine's settled pair (reading 15): absent is the zero pair.
   struct Rest { long step = -1; std::map<int, double> in, out; };
@@ -388,8 +395,9 @@ private:
                     const Json& difference, const std::string& subsumedBy, long sustainThrough,
                     bool ringAvailable) const;
   void trim_ring();
-  bool downstream(const Chain& c, const std::string& from, const std::string& to) const;
-  void drop_dead_chains();
+  // The splice records of K_j, closing with `outcome` at `close`, in order of
+  // (step, from), each ticked after K_j's own record.
+  void append_splices(std::vector<Json>& lines, const Open& kj, const std::string& outcome, const Stamp& close);
   void persist_step(std::vector<Json>& lines);
   Json checkpoint_json() const;
   static std::vector<ActiveEntry> actives_of(const Machine& m);
