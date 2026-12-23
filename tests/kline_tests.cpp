@@ -90,6 +90,8 @@ struct Rig {
       v.running = &rt.running_machines();
       v.isre = rt.last_isre();
       v.osre = rt.last_osre();
+      const auto held = rt.held_snapshot();
+      v.held = &held;
       v.fingerprint = std::string(64, 'a');
       tracker.on_step(v);
     };
@@ -265,6 +267,22 @@ int main() {
     CHECK(find(recs, "One", "completed", 3).is_object(), "the next opens after a step without a match");
   }
 
+  std::cout << "heldBefore: the held output regions before the K-line opened (RealityEngine_CI#1134)\n";
+  {
+    Rig r;
+    r.add(machine("One", 2, 12, "one", event("o0", {1, 1}, true, {}, true)));
+    r.step({{2, 1}, {3, 1}});  // 0: presents into [12,14), single-shot
+    r.step({});                // 1: the region is held, its cells -1
+    r.step({{2, 1}, {3, 1}});  // 2: a new K-line, opened over the held region
+    auto recs = r.records();
+    Json first = find(recs, "One", "completed", 0), second = find(recs, "One", "completed", 2);
+    CHECK(first.is_object() && kline::jcs(first.at("heldBefore")) == "[]",
+          "the first K-line opened over nothing held");
+    CHECK(second.is_object() && kline::jcs(second.at("heldBefore")) ==
+              R"([{"latched":[],"machine":"One","region":{"length":2,"offset":12}}])",
+          "the second names One's held region, no cell latched");
+  }
+
   std::cout << "dwell: one K-line holding a set of events\n";
   {
     Rig r;
@@ -337,7 +355,7 @@ int main() {
     r.step({{0, 1}, {1, 1}});
     auto recs = r.records();
     Json c = find(recs, "Linear", "completed", 0);
-    CHECK(c.is_object() && c.at("format").as_string() == "re-kline/3", "records are re-kline/3");
+    CHECK(c.is_object() && c.at("format").as_string() == "re-kline/4", "records are re-kline/4");
     if (c.is_object()) {
       CHECK(c.at("kind").as_string() == "episode" && c.at("open").at("reason").as_string() == "departure",
             "an episode that departed");
@@ -445,7 +463,7 @@ int main() {
       Json xy = find_splice(recs, xi, yi);
       CHECK(xy.is_object(), "X splices into Y");
       if (xy.is_object()) {
-        CHECK(xy.at("format").as_string() == "re-kline/3" && xy.at("outcome").as_string() == "completed",
+        CHECK(xy.at("format").as_string() == "re-kline/4" && xy.at("outcome").as_string() == "completed",
               "a re-kline/3 splice record with Y's outcome");
         CHECK(num(xy.at("splice").at("step")) == 2 && jcs(xy.at("splice").at("cells")) == "[[2,1]]",
               "at step 2, on cell 2 = 1: " + jcs(xy.at("splice")));
@@ -673,7 +691,7 @@ int main() {
       std::string bundle = t.export_bundle({}, 0, {});
       auto nl = bundle.find('\n');
       Json header = json::parse(bundle.substr(0, nl));
-      CHECK(header.at("format").as_string() == "re-kline-bundle/3", "an export is a re-kline-bundle/3");
+      CHECK(header.at("format").as_string() == "re-kline-bundle/4", "an export is a re-kline-bundle/4");
       CHECK(num(header.at("controls").at("klineMaxSpan")) == 256, "its controls carry klineMaxSpan");
       CHECK(header.at("sha256").as_string() == kline::sha256_hex(bundle.substr(nl + 1)),
             "its sha256 covers the lines after the header");

@@ -175,7 +175,7 @@ K-lines (RealityEngine_CI#603, #178) are captured in `src/kline.cpp`
 (`include/reality/kline.hpp`) at the step completion point, beside arbitration
 retention: the tracker observes each committed step's sequence results and the
 running machines' active events, never re-deriving the transition rule, and
-appends closed K-lines (`re-kline/3`, SURFACE_SPEC "Windows" phase 1 and its
+appends closed K-lines (`re-kline/4`: `/3` plus `heldBefore`, the held output regions before the K-line opened, RealityEngine_CI#1134; SURFACE_SPEC "Windows" phase 1 and its
 "Readings that pin the rules", RealityEngine_CI#911) and `sustain-end` events to the instance's
 store, `<INSTANCE_KLINE_DIR>/<uuid>/` (default the clock dir's sibling
 `klines/`), fsynced before the completion is published, with the open table

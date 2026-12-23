@@ -96,6 +96,9 @@ struct StepView {
   const std::map<std::string, Machine>* running = nullptr;
   const TrajectoryEntry* isre = nullptr;
   const TrajectoryEntry* osre = nullptr;
+  // The held output regions after this step (SURFACE_SPEC 1.6.3), for a
+  // K-line's heldBefore (re-kline/4, RealityEngine_CI#1134).
+  const std::vector<PerceptualSpaceRuntime::HeldSnapshot>* held = nullptr;
   std::string fingerprint;
 };
 
@@ -251,7 +254,8 @@ public:
   // The active lists capture starts from, read from the running machines when
   // capture starts mid-drive and after a restore, so a path already in flight
   // opens an `entry` K-line (SURFACE_SPEC "Windows", openings).
-  void set_baseline(const std::map<std::string, Machine>& running);
+  void set_baseline(const std::map<std::string, Machine>& running,
+                    const std::vector<PerceptualSpaceRuntime::HeldSnapshot>& held = {});
   std::optional<Json> get(const std::string& id) const;
   Json stats() const;
   // A re-kline-bundle/1: JSON Lines, header first. Marks the segments it
@@ -329,6 +333,7 @@ private:
     // when the ring is gone (a shutdown).
     Json focalPairs = Json::Array{};
     Json focalActiveBefore = Json::Array{};
+    Json focalHeldBefore = Json::Array{};
     RegionMapping input, output;
   };
   struct Sustain {
@@ -360,6 +365,8 @@ private:
     // machine name -> input vector and outputs at this step
     std::map<std::string, Vector> inputs;
     std::map<std::string, Json> outputs;
+    // The held output regions after this step (#1134).
+    std::vector<PerceptualSpaceRuntime::HeldSnapshot> held;
   };
 
   std::string instance_;
@@ -385,6 +392,10 @@ private:
   std::map<std::string, Closed> closed_;
   std::vector<StepRecord> ring_;
   std::map<std::string, std::vector<ActiveEntry>> baseline_;  // before ring_.front()
+  std::vector<PerceptualSpaceRuntime::HeldSnapshot> baselineHeld_;  // held before ring_.front() (#1134)
+  // The held regions of `machines` after `step` (the newest ring record at or
+  // before it, else the state before the ring), as heldBefore JSON.
+  Json held_at(const std::set<std::string>& machines, long step) const;
   std::map<std::string, std::vector<ActiveEntry>> current_;   // after the last step
 
   Stamp stamp(long long lamport, long step, long long commit) const;

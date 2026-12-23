@@ -2801,7 +2801,7 @@ private:
       klines->on_reset();
       // A restore is a reset for capture; the paths it restored in flight
       // open `entry` K-lines (SURFACE_SPEC "Windows", openings).
-      klines->set_baseline(spaceRuntime.running_machines());
+      klines->set_baseline(spaceRuntime.running_machines(), spaceRuntime.held_snapshot());
     }
     return true;
   }
@@ -2893,6 +2893,8 @@ private:
       view.running = &spaceRuntime.running_machines();
       view.isre = spaceRuntime.last_isre();
       view.osre = spaceRuntime.last_osre();
+      const auto held = spaceRuntime.held_snapshot();
+      view.held = &held;
       view.fingerprint = corpusFingerprint;
       klines->on_step(view);
     } catch (const std::exception& e) {
@@ -3085,7 +3087,7 @@ private:
         if (on && !klines->controls().capture) {
           try {
             klines->start_capture();
-            klines->set_baseline(spaceRuntime.running_machines());
+            klines->set_baseline(spaceRuntime.running_machines(), spaceRuntime.held_snapshot());
           } catch (const std::exception& e) { kline_failed(e); }
         } else if (!on) {
           klines->controls().capture = false;
