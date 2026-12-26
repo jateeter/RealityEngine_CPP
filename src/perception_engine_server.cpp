@@ -4355,9 +4355,24 @@ private:
     return id;
   }
 
+  static int frame_starter_timeout_ms() {
+    // Dedicated lifecycle timeout (SURFACE_SPEC "Frame starter", RealityEngine_LSP#275):
+    // 120 s by default, matching all other voters without raising HTTP_CLIENT_TIMEOUT_MS.
+    const char* raw = std::getenv("PE_FRAME_STARTER_TIMEOUT_SECONDS");
+    int secs = 120;
+    if (raw && *raw) {
+      try {
+        int parsed = std::stoi(raw);
+        if (parsed > 0) secs = parsed;
+      } catch (...) {}
+    }
+    return secs * 1000;
+  }
+
   Json lifecycle(const std::string& method, const std::string& path, const Json& body, const std::string& key) {
     return json::parse(http::request_json(method, lifecycle_url() + path, json::stringify(body),
-                                          {{"Authorization", "Bearer " + key}, {"Content-Type", "application/json"}}));
+                                          {{"Authorization", "Bearer " + key}, {"Content-Type", "application/json"}},
+                                          frame_starter_timeout_ms()));
   }
 
   void starter_step(const Json& step) {

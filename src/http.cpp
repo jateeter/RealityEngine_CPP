@@ -1198,10 +1198,11 @@ static std::map<std::string, size_t> clientCursor;
 static std::string request_body(const std::string& method,
                                 const std::string& url,
                                 const std::string& body,
-                                const std::map<std::string, std::string>& headers = {}) {
+                                const std::map<std::string, std::string>& headers = {},
+                                int timeoutOverrideMs = 0) {
   ParsedUrl parsed = parse_url(url);
   size_t poolSize = static_cast<size_t>(env_int("HTTP_CLIENT_POOL_SIZE", 4));
-  int timeoutMs = env_int("HTTP_CLIENT_TIMEOUT_MS", 5000, 100);
+  int timeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : env_int("HTTP_CLIENT_TIMEOUT_MS", 5000, 100);
   std::string idempotencyKey;
   if (method == "POST" || method == "PATCH") {
     idempotencyKey = make_idempotency_key();
@@ -1227,8 +1228,8 @@ std::string request_json(const std::string& method, const std::string& url, cons
   return request_body(method, url, body);
 }
 
-std::string request_json(const std::string& method, const std::string& url, const std::string& body, const std::map<std::string, std::string>& headers) {
-  return request_body(method, url, body, headers);
+std::string request_json(const std::string& method, const std::string& url, const std::string& body, const std::map<std::string, std::string>& headers, int timeoutMs) {
+  return request_body(method, url, body, headers, timeoutMs);
 }
 
 std::string post_json(const std::string& url, const std::string& body) {
