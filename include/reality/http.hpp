@@ -157,7 +157,7 @@ std::optional<double> parse_finite_number(const std::string& text);
 void set_client_clock(std::function<std::string()> stamp,
                       std::function<void(const std::optional<std::string>&)> receive);
 std::string request_json(const std::string& method, const std::string& url, const std::string& body = "");
-std::string request_json(const std::string& method, const std::string& url, const std::string& body, const std::map<std::string, std::string>& headers);
+std::string request_json(const std::string& method, const std::string& url, const std::string& body, const std::map<std::string, std::string>& headers, int timeoutMs = 0);
 std::string post_json(const std::string& url, const std::string& body);
 std::string get(const std::string& url);
 void close_persistent_connections();
