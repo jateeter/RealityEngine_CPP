@@ -7,23 +7,23 @@ This is the maintained documentation set for RealityEngine_CPP.
 | Document | Purpose |
 | --- | --- |
 | [../README.md](../README.md) | Project overview, build, run, and scope. |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Visual native architecture overview. |
-| [API_EQUIVALENCE.md](API_EQUIVALENCE.md) | API parity against the LSP and Scala runtimes. |
-| [VECTOR_MANAGEMENT.md](VECTOR_MANAGEMENT.md) | Dynamic perceptual-vector strategy. |
-| [ACRONYMS.md](ACRONYMS.md) | Acronym definitions. |
-| [BIBLIOGRAPHY.md](BIBLIOGRAPHY.md) | External and project references. |
+| [Architecture.md](Architecture.md) | Visual native architecture overview. |
+| [API-Equivalence.md](API-Equivalence.md) | API parity against the other voting runtimes. |
+| [Vector-Management.md](Vector-Management.md) | Dynamic perceptual-vector strategy. |
+| [Acronyms.md](Acronyms.md) | Acronym definitions. |
+| [Bibliography.md](Bibliography.md) | External and project references. |
 
 ## Operations
 
 | Document | Purpose |
 | --- | --- |
-| [OPERATIONS.md](OPERATIONS.md) | Startup, shutdown, environment variables, and Qdrant ownership. |
-| [LOCAL_AI_INTEGRATION.md](LOCAL_AI_INTEGRATION.md) | localAIStack bridge and guarded invocation endpoints. |
-| [E2E_TESTING.md](E2E_TESTING.md) | Corpus, domain, and service-boundary validation. |
+| [Operations.md](Operations.md) | Startup, shutdown, environment variables, and Qdrant ownership. |
+| [Local-AI-Integration.md](Local-AI-Integration.md) | localAIStack bridge and guarded invocation endpoints. |
+| [E2E-Testing.md](E2E-Testing.md) | Corpus, domain, and service-boundary validation. |
 
 ## API Contracts
 
 | Document | Purpose |
 | --- | --- |
-| [openapi/reality-engine.yaml](openapi/reality-engine.yaml) | Reality Engine OpenAPI contract. |
-| [openapi/perception-engine.yaml](openapi/perception-engine.yaml) | Perception Engine OpenAPI contract. |
+| [../docs/openapi/reality-engine.yaml](../docs/openapi/reality-engine.yaml) | Reality Engine OpenAPI contract. |
+| [../docs/openapi/perception-engine.yaml](../docs/openapi/perception-engine.yaml) | Perception Engine OpenAPI contract. |

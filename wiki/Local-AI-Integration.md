@@ -4,7 +4,7 @@
 model. The Reality Engine receives assembled vectors and remains neutral about
 the upstream AI provider. `VECTOR_DIMENSION` is a legacy compatibility floor;
 the logical perceptual-space dimension should be derived from active machine and
-source mappings. See [Vector Management](Vector-Management).
+source mappings. See [Vector Management](Vector-Management.md).
 
 ## Compatibility Profile
 

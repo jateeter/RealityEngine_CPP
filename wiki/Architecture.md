@@ -91,10 +91,10 @@ sequenceDiagram
 
 | Need | Document |
 | --- | --- |
-| Documentation index | [README.md](README.md) |
-| API parity | [API_EQUIVALENCE.md](API_EQUIVALENCE.md) |
-| Vector model | [VECTOR_MANAGEMENT.md](VECTOR_MANAGEMENT.md) |
-| Operations | [OPERATIONS.md](OPERATIONS.md) |
-| Local AI bridge | [LOCAL_AI_INTEGRATION.md](LOCAL_AI_INTEGRATION.md) |
-| Acronyms | [ACRONYMS.md](ACRONYMS.md) |
-| Bibliography | [BIBLIOGRAPHY.md](BIBLIOGRAPHY.md) |
+| Documentation index | [Documentation-Index.md](Documentation-Index.md) |
+| API parity | [API-Equivalence.md](API-Equivalence.md) |
+| Vector model | [Vector-Management.md](Vector-Management.md) |
+| Operations | [Operations.md](Operations.md) |
+| Local AI bridge | [Local-AI-Integration.md](Local-AI-Integration.md) |
+| Acronyms | [Acronyms.md](Acronyms.md) |
+| Bibliography | [Bibliography.md](Bibliography.md) |

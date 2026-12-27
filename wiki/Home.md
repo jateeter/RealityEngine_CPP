@@ -9,18 +9,18 @@ behavioral model and keeps operational compatibility with the shared
 
 ## Pages
 
-- [Getting Started](Getting-Started)
-- [Architecture](Architecture)
-- [Documentation Index](Documentation-Index)
-- [Operations](Operations)
-- [API Equivalence](API-Equivalence)
-- [OpenAPI](OpenAPI)
-- [Local AI Integration](Local-AI-Integration)
-- [Vector Management](Vector-Management)
-- [E2E Testing](E2E-Testing)
-- [Shared Qdrant](Shared-Qdrant)
-- [Acronyms](Acronyms)
-- [Bibliography](Bibliography)
+- [Getting Started](Getting-Started.md)
+- [Architecture](Architecture.md)
+- [Documentation Index](Documentation-Index.md)
+- [Operations](Operations.md)
+- [API Equivalence](API-Equivalence.md)
+- [OpenAPI](OpenAPI.md)
+- [Local AI Integration](Local-AI-Integration.md)
+- [Vector Management](Vector-Management.md)
+- [E2E Testing](E2E-Testing.md)
+- [Shared Qdrant](Shared-Qdrant.md)
+- [Acronyms](Acronyms.md)
+- [Bibliography](Bibliography.md)
 
 ## Quick Commands
 
