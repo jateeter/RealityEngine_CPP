@@ -2542,6 +2542,36 @@ static bool source_reported_active(const SourceConfig& s, long long now) {
   return true;
 }
 
+bool PerceptionEngine::reconcile_expired_source(const std::string& id, const Json& expected) {
+  auto it = sources.find(id);
+  if (it == sources.end() || !expected.is_object() || expected.object().size() != 9) return false;
+  const auto& s = it->second;
+  if (s.kind != "sensor" || s.ttlMs <= 0 || s.region.offset < 0 || s.region.length <= 0 ||
+      s.region.offset + s.region.length > static_cast<int>(persistentVector.size())) return false;
+  const auto actual = to_json(s);
+  for (const auto* key : {"id", "sensorId", "name", "type", "origin", "ttlMs", "region", "lastUpdated", "lastValue"}) {
+    auto want = expected.object().find(key), got = actual.object().find(key);
+    if (want == expected.object().end() || got == actual.object().end() ||
+        json::stringify(want->second) != json::stringify(got->second)) return false;
+  }
+  if (s.lastUpdated && *s.lastUpdated < 0) return false;
+  if (s.lastUpdated ? now_ms() - *s.lastUpdated <= s.ttlMs : !s.lastValue.empty()) return false;
+  for (const auto& [otherId, other] : sources) {
+    if (otherId == id) continue;
+    if ((other.kind == "sensor" && other.sensorId == s.sensorId) ||
+        (other.region.offset < s.region.offset + s.region.length &&
+         s.region.offset < other.region.offset + other.region.length)) return false;
+  }
+  for (int cell = s.region.offset; cell < s.region.offset + s.region.length; ++cell)
+    if (osreFold.count(cell)) return false;
+  for (int cell = s.region.offset; cell < s.region.offset + s.region.length; ++cell) {
+    persistentVector[cell] = 0.0;
+    retiredSourceCells.insert(cell);
+  }
+  it->second.active = false;
+  return true;
+}
+
 bool PerceptionEngine::deactivate_source(const std::string& id) {
   // Activation is earned; deactivation is not. add_source derives a sensor's
   // stored flag from value liveness and ignores the flag a caller asks for,
@@ -2870,6 +2900,10 @@ std::vector<PerceptionEngine::CompositionCell> PerceptionEngine::composition() c
 
 Vector PerceptionEngine::assemble_vector(std::vector<FoldRecord>* folds) const {
   Vector out = persistentVector;
+  // Fence a late pre-retirement RE reply. Live Sources still compose normally;
+  // a cell subsequently written by an OSRE owner keeps that owner's value.
+  for (int cell : retiredSourceCells)
+    if (cell >= 0 && cell < static_cast<int>(out.size()) && !osreFold.count(cell)) out[cell] = 0.0;
   // Which cells a source wrote this instant: only those are folded with the
   // OSRE term; a cell only the OSRE holds keeps its value. `writer` is the
   // source whose value landed -- the last writer in composition order.

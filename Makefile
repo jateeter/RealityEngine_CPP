@@ -45,7 +45,7 @@ SRC_OBJ := $(SRC:%.cpp=$(OBJ_DIR)/%.o)
 SERVER_OBJ := $(OBJ_DIR)/src/reality_engine_server.o $(OBJ_DIR)/src/perception_engine_server.o
 CLI_OBJ    := $(OBJ_DIR)/src/http.o $(OBJ_DIR)/tools/reality_engine_cli.o
 
-TEST_NAMES := reality_engine_tests kline_tests isre_tests snapshot_tests arbiter_tests sta_checker_tests mqtt_client_tests http_session_tests http_tls_tests a2a_framework_tests \
+TEST_NAMES := reality_engine_tests shared_source_reconciliation_tests kline_tests isre_tests snapshot_tests arbiter_tests sta_checker_tests mqtt_client_tests http_session_tests http_tls_tests a2a_framework_tests \
               mqtt_mapping_tests e2e_machine_sequences e2e_machine_domains \
               e2e_domain_scenarios e2e_ai_trigger_dispatch e2e_yuma_localai_cascade \
               cesgen_oracles_parity cesgen_provenance cesgen_composition \
