@@ -15,7 +15,7 @@ Project-local references:
 
 | Document | Purpose |
 | --- | --- |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Current native architecture. |
-| [API_EQUIVALENCE.md](API_EQUIVALENCE.md) | C++ API status against the AI reference. |
-| [VECTOR_MANAGEMENT.md](VECTOR_MANAGEMENT.md) | Dynamic vector management plan. |
-| [E2E_TESTING.md](E2E_TESTING.md) | End-to-end validation of the machine corpus and service boundary. |
+| [Architecture.md](Architecture.md) | Current native architecture. |
+| [API-Equivalence.md](API-Equivalence.md) | C++ API status against the canonical surface specification. |
+| [Vector-Management.md](Vector-Management.md) | Dynamic vector management plan. |
+| [E2E-Testing.md](E2E-Testing.md) | End-to-end validation of the machine corpus and service boundary. |
