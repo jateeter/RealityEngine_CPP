@@ -1,3 +1,4 @@
+#include "reality/acs_vote.hpp"
 #include "reality/clone_space.hpp"
 #include "reality/http.hpp"
 #include "reality/instance_clock.hpp"
@@ -1070,6 +1071,17 @@ public:
     });
     server.route("POST", "/api/engine/process", [this](const http::Request& req) {
       auto body = parse_body(req);
+      // A vote (SURFACE_SPEC 1.7.0, RealityEngine_CI#1175) commits nothing: it
+      // takes no lock, records no history and touches no machine.
+      if (body.is_object() && body.object().count("acsVote")) {
+        for (const char* k : {"vector", "sparseVector", "domainVectors"})
+          if (body.object().count(k)) return http::error_response(std::string("a vote (acsVote) carries no ") + k, 400);
+        if (!acsVoter.voter) return http::error_response("this instance cannot vote: " + acsVoter.error, 503);
+        std::optional<acs::VoteError> err;
+        Json verdict = acsVoter.voter->vote(body.at("acsVote"), err);
+        if (err) return http::error_response(err->message, err->status);
+        return ok(Json::Object{{"result", Json::Object{{"acsVerdict", verdict}}}});
+      }
       auto vec = json::to_numbers(body.at("vector"));
       Json::Array outputs;
       // Runs against the RUNTIME's machines, not the machine registry's.
@@ -3321,6 +3333,20 @@ private:
   // GET /api/engine/clock and a step's reply report. Before the first, the
   // clock as booted.
   InstanceClock::Stamp lastCommit{clock.lamport(), clock.commit()};
+  // The ACS vote's policy and key (SURFACE_SPEC 1.7.0, RealityEngine_CI#1175),
+  // read once at boot; an instance without them answers a vote 503 with why.
+  struct AcsVoterSlot {
+    std::optional<acs::Voter> voter;
+    std::string error;
+  };
+  static AcsVoterSlot boot_acs_voter(const std::string& uuid) {
+    try {
+      return {acs::voter_from_env(uuid), ""};
+    } catch (const std::exception& e) {
+      return {std::nullopt, e.what()};
+    }
+  }
+  AcsVoterSlot acsVoter = boot_acs_voter(clock.instance());
   // K-lines (RealityEngine_CI#603): the episodes captured at each committed
   // step, in the instance's store. The controls klineCapture (default false
   // until the PE half lands), klineFeedbackHops and klineStoreMaxBytes are on
