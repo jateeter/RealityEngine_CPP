@@ -87,8 +87,9 @@ $(BIN_DIR)/cesgen_index_compile: $(OBJ_DIR)/tests/cesgen_index_compile.o | $(BIN
 $(TEST_NAMES:%=$(BIN_DIR)/%): $(BIN_DIR)/%: $(SRC_OBJ) $(OBJ_DIR)/tests/%.o | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
-test: $(BIN_DIR)/reality_engine_tests $(BIN_DIR)/kline_tests $(BIN_DIR)/isre_tests $(BIN_DIR)/snapshot_tests $(BIN_DIR)/arbiter_tests $(BIN_DIR)/sta_checker_tests $(BIN_DIR)/mqtt_client_tests $(BIN_DIR)/mqtt_mapping_tests $(BIN_DIR)/http_session_tests $(BIN_DIR)/http_tls_tests $(BIN_DIR)/a2a_framework_tests
+test: $(BIN_DIR)/reality_engine_tests $(BIN_DIR)/shared_source_reconciliation_tests $(BIN_DIR)/kline_tests $(BIN_DIR)/isre_tests $(BIN_DIR)/snapshot_tests $(BIN_DIR)/arbiter_tests $(BIN_DIR)/sta_checker_tests $(BIN_DIR)/mqtt_client_tests $(BIN_DIR)/mqtt_mapping_tests $(BIN_DIR)/http_session_tests $(BIN_DIR)/http_tls_tests $(BIN_DIR)/a2a_framework_tests
 	$(BIN_DIR)/reality_engine_tests
+	$(BIN_DIR)/shared_source_reconciliation_tests
 	$(BIN_DIR)/kline_tests
 	$(BIN_DIR)/isre_tests
 	$(BIN_DIR)/snapshot_tests
