@@ -2547,7 +2547,7 @@ bool PerceptionEngine::reconcile_expired_source(const std::string& id, const Jso
   if (it == sources.end() || !expected.is_object() || expected.object().size() != 9) return false;
   const auto& s = it->second;
   if (s.kind != "sensor" || s.ttlMs <= 0 || s.region.offset < 0 || s.region.length <= 0 ||
-      s.region.offset + s.region.length > static_cast<int>(persistentVector.size())) return false;
+      static_cast<long long>(s.region.offset) + s.region.length > static_cast<long long>(persistentVector.size())) return false;
   const auto actual = to_json(s);
   for (const auto* key : {"id", "sensorId", "name", "type", "origin", "ttlMs", "region", "lastUpdated", "lastValue"}) {
     auto want = expected.object().find(key), got = actual.object().find(key);
@@ -2559,8 +2559,8 @@ bool PerceptionEngine::reconcile_expired_source(const std::string& id, const Jso
   for (const auto& [otherId, other] : sources) {
     if (otherId == id) continue;
     if ((other.kind == "sensor" && other.sensorId == s.sensorId) ||
-        (other.region.offset < s.region.offset + s.region.length &&
-         s.region.offset < other.region.offset + other.region.length)) return false;
+        (static_cast<long long>(other.region.offset) < static_cast<long long>(s.region.offset) + s.region.length &&
+         static_cast<long long>(s.region.offset) < static_cast<long long>(other.region.offset) + other.region.length)) return false;
   }
   for (int cell = s.region.offset; cell < s.region.offset + s.region.length; ++cell)
     if (osreFold.count(cell)) return false;
