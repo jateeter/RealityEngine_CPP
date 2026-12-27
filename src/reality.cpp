@@ -2560,7 +2560,7 @@ bool PerceptionEngine::reconcile_expired_source(const std::string& id, const Jso
     if (otherId == id) continue;
     if (other.region.offset < 0 || other.region.length < 0) return false;
     if ((other.kind == "sensor" && other.sensorId == s.sensorId) ||
-        (static_cast<long long>(other.region.offset) < static_cast<long long>(s.region.offset) + s.region.length &&
+        (other.region.length > 0 && static_cast<long long>(other.region.offset) < static_cast<long long>(s.region.offset) + s.region.length &&
          static_cast<long long>(s.region.offset) < static_cast<long long>(other.region.offset) + other.region.length)) return false;
   }
   for (int cell = s.region.offset; cell < s.region.offset + s.region.length; ++cell)
