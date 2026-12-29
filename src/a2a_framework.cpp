@@ -1535,6 +1535,8 @@ Json A2AService::dispatch_a2a_uncounted(const Json& request,
         {"nonce", ""},
         {"timestampMs", static_cast<double>(unix_now_ms())},
       }},
+      {"caller", request.at("caller").is_object() ? request.at("caller")
+                                                  : Json(Json::Object{{"service", "perception-engine"}})},
       {"target", Json::Object{{"agentId", agentId}, {"url", targetUrl}}},
       {"prompt", Json::Object{{"text", prompt}}},
       {"extension", extension},
