@@ -568,6 +568,87 @@ std::string key_list(const Json& obj) {
 // RealityEngine_CI#1226 (owner ruling 2026-12-29): the default policy is
 // A2A_FRAMEWORK_SPEC 7.2's document (golden vector V-G6), and a2a/status has
 // exactly SURFACE_SPEC's key sets.
+// RealityEngine_CI#1229, A2A_FRAMEWORK_SPEC 7.3 (golden vector V-G7): the five
+// pre-send hooks are decided in order; deny/ask/defer stop the dispatch at that
+// hook and no later hook is decided; modify carries its redaction to the send.
+void test_egress_pre_send_sequence_1229() {
+  const std::vector<std::string> hooks{"steps/sessionStart", "steps/agentTrigger", "steps/userMessage",
+                                       "steps/turnStart", "steps/toolCallRequest"};
+  auto rule = [](const std::string& disp, const std::string& hook, Json::Object extra) {
+    const std::string shortName = hook.substr(hook.find('/') + 1);
+    Json::Object then{{"disposition", disp}, {"reason", disp + "-at-" + shortName}};
+    for (auto& [k, v] : extra) then[k] = v;
+    return Json(Json::Object{
+        {"id", disp + "-" + shortName}, {"hook", hook},
+        {"when", Json::Object{{"field", "extension.dispatch.skill"}, {"op", "eq"}, {"value", disp + "@" + shortName}}},
+        {"then", Json(then)}});
+  };
+  Json::Array rules;
+  for (const auto& h : hooks) rules.push_back(rule("deny", h, {}));
+  rules.push_back(rule("ask", "steps/agentTrigger", {}));
+  rules.push_back(rule("defer", "steps/turnStart", {{"deferMs", 5000.0}}));
+  rules.push_back(rule("modify", "steps/userMessage", {{"redact", Json::Array{std::string("prompt.text")}}}));
+  rules.push_back(Json(Json::Object{
+      {"id", "deny-redacted-prompt"}, {"hook", "steps/toolCallRequest"},
+      {"when", Json::Object{{"field", "prompt.text"}, {"op", "eq"}, {"value", "[REDACTED]"}}},
+      {"then", Json::Object{{"disposition", "deny"}, {"reason", "saw-redacted-prompt"}}}}));
+  const Json policy = Json::Object{
+      {"policyVersion", "re-a2a-policy-v0.1"},
+      {"default", Json::Object{{"disposition", "allow"}, {"reason", "default-allow"}}},
+      {"rules", Json(rules)}};
+  CHECK(policy_digest(policy) == "f9e51d27c0d3859f2049a94da3c1d4bdbbb7f0ea4aee2f96ba42e00f73146bb6",
+        "#1229 V-G7 policy digest");
+
+  A2AService svc("inst-cpp-1229", 5300);
+  svc.set_policy(policy);
+  std::string sentPrompt;
+  auto transport = [&](const std::string&, const std::map<std::string, std::string>&, const Json& rpc) {
+    sentPrompt = rpc.at("params").at("message").at("parts").array()[0].at("text").as_string();
+    return std::make_pair(200, Json(Json::Object{{"jsonrpc", "2.0"}, {"id", rpc.at("id")},
+        {"result", Json::Object{{"task", Json::Object{{"id", "t"},
+            {"status", Json::Object{{"state", "TASK_STATE_COMPLETED"}}}}}}}}));
+  };
+  auto allows = [&]() { return svc.status_json().at("telemetry").at("decisionsAllow").as_number(); };
+  int n = 0;
+  auto dispatch = [&](const std::string& skill) {
+    return svc.dispatch_a2a(Json::Object{{"dispatchId", "disp-1229-" + std::to_string(++n)},
+        {"targetUrl", "https://agent.localhost/a2a"}, {"agentId", "agent-1"},
+        {"skill", skill}, {"prompt", "Execute RealityEngine step"}}, transport);
+  };
+
+  double before = allows();
+  // Five pre-send allows, then toolCallResult's allow on the reply.
+  CHECK(dispatch("respond").at("status").as_string() == "delivered" && allows() - before == 6,
+        "#1229 all-allow decides all five pre-send hooks, then sends");
+  for (size_t i = 0; i < hooks.size(); ++i) {
+    const std::string shortName = hooks[i].substr(6);
+    before = allows();
+    const Json out = dispatch("deny@" + shortName);
+    CHECK(out.at("status").as_string() == "failed" &&
+              out.at("error").as_string() == "acs:deny:" + hooks[i] + ":deny-at-" + shortName &&
+              allows() - before == static_cast<double>(i),
+          "#1229 deny at " + hooks[i] + " stops there with exactly the earlier hooks decided");
+  }
+  before = allows();
+  const Json asked = dispatch("ask@agentTrigger");
+  bool askHook = false;
+  const Json pending = svc.list_asks("pending");
+  for (const auto& a : pending.at("asks").array()) {
+    if (a.at("askId").as_string() == asked.at("askId").as_string()) askHook = a.at("hook").as_string() == "steps/agentTrigger";
+  }
+  CHECK(asked.at("status").as_string() == "parked" && askHook && allows() - before == 1,
+        "#1229 ask at agentTrigger parks before userMessage, the ask naming its hook");
+  before = allows();
+  const Json deferred = dispatch("defer@turnStart");
+  CHECK(deferred.at("status").as_string() == "parked" && deferred.at("decision").at("hook").as_string() == "steps/turnStart" &&
+            allows() - before == 3,
+        "#1229 defer at turnStart parks before toolCallRequest");
+  const Json modified = dispatch("modify@userMessage");
+  CHECK(modified.at("status").as_string() == "failed" &&
+            modified.at("error").as_string() == "acs:deny:steps/toolCallRequest:saw-redacted-prompt",
+        "#1229 modify at userMessage carries the redaction to toolCallRequest");
+}
+
 void test_default_policy_and_status_shape_1226() {
   const Json def = A2AService::default_policy();
   CHECK(policy_digest(def) == "f01637e5cc69704e65bab224499794708f55abb727ef1cdb955190055963d348",
@@ -608,6 +689,7 @@ int main() {
   test_k2_service_routes_and_asks();
   test_k4_k6_k9_k10_k11_remainder();
   test_default_policy_and_status_shape_1226();
+  test_egress_pre_send_sequence_1229();
   std::cout << (failures ? "FAILED: " : "PASSED: ") << failures << " failure(s)\n";
   return failures ? 1 : 0;
 }
