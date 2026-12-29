@@ -138,6 +138,23 @@ public:
   std::vector<std::string> validate_overlaps(bool allowOverlap = false) const;
 
   const std::vector<MappingRule>& rules() const { return rules_; }
+
+  // The sources the MQTT integration declares when the bridge is enabled,
+  // before any message arrives (RealityEngine_CI#163 points 1 and 2a, #1199).
+  // A rule qualifies only when its own declaration fixes both halves of the
+  // source: a topicFilter without wildcards (+ or #) is the one topic that can
+  // feed it, and a sensorIdTemplate without captures ({n}) fixes the id (an
+  // empty template resolves to the topic itself). Every other rule declares on
+  // first signal, when the topic is known. Order is declaration order. The
+  // same rule as Scala's MqttSources.declarable.
+  struct DeclarableSource {
+    std::string sensorId;
+    std::string topic;
+    int offset = 0;
+    int length = 1;
+    long ttlMs = 30000;
+  };
+  std::vector<DeclarableSource> declarable_sources() const;
   // Metrics are heap-allocated unique_ptrs because MappingMetrics has a
   // non-movable mutex; we return references and the registry owns them.
   MappingMetrics& metrics(size_t i)             { return *metrics_[i]; }

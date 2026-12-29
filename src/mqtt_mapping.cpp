@@ -483,4 +483,20 @@ json::Value MappingRegistry::to_json() const {
   return json::Value::Object{{"mappings", arr}};
 }
 
+std::vector<MappingRegistry::DeclarableSource> MappingRegistry::declarable_sources() const {
+  std::vector<DeclarableSource> out;
+  for (const auto& r : rules_) {
+    if (r.topicFilter.find_first_of("+#") != std::string::npos) continue;
+    if (r.sensorIdTemplate.find('{') != std::string::npos) continue;
+    DeclarableSource d;
+    d.sensorId = r.sensorIdTemplate.empty() ? r.topicFilter : r.sensorIdTemplate;
+    d.topic = r.topicFilter;
+    d.offset = r.offset;
+    d.length = r.length;
+    d.ttlMs = r.ttlMs;
+    out.push_back(std::move(d));
+  }
+  return out;
+}
+
 }  // namespace reality::mqtt
