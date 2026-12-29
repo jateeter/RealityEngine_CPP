@@ -1513,67 +1513,72 @@ Json A2AService::dispatch_a2a_uncounted(const Json& request,
     return Json::Object{{"dispatchId", dispatchId}, {"status", "failed"}, {"error", "token_in_extension_forbidden"}};
   }
 
+  // § 7.3 (RealityEngine_CI#1229): the five pre-send hooks in order, each
+  // decided against the same payload with requestId <messageId>:<hook>.
+  // allow goes on, modify carries its redaction forward, and deny, ask or
+  // defer stops the dispatch at that hook; a hook not reached is not recorded.
+  static const char* const kPreSendHooks[] = {
+    "steps/sessionStart", "steps/agentTrigger", "steps/userMessage",
+    "steps/turnStart", "steps/toolCallRequest",
+  };
   Json preDecision;
   Json openEntry;
   std::string askId;
-  std::string disp;
+  std::string disp = "allow";
+  std::string stopHook;
+  std::string sendPrompt = prompt;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    const long long seq = ++sequenceCounter_;
-    const Json clock = Json::Object{
-      {"instance", instanceUuid_},
-      {"lamport", static_cast<double>(seq)},
-      {"step", static_cast<double>(seq)},
-    };
-    const Json startPayload = Json::Object{
+    Json payload = Json::Object{
       {"request", Json::Object{
-        {"requestId", messageId + ":start"},
         {"sessionId", dispatchId},
         {"nonce", ""},
         {"timestampMs", static_cast<double>(unix_now_ms())},
       }},
-      {"extension", extension},
-    };
-    const Json startDec = Json::Object{
-      {"hook", "steps/sessionStart"},
-      {"disposition", "allow"},
-      {"reason", "dispatch-session-start"},
-      {"policyDigest", policyDigest_.empty() ? std::string(64, '0') : policyDigest_},
-      {"requestId", messageId + ":start"},
-      {"sessionId", dispatchId},
-      {"clock", clock},
-    };
-    openEntry = append_session_audit_locked(dispatchId, "steps/sessionStart", startPayload, startDec, clock);
-
-    const long long gSeq = ++sequenceCounter_;
-    const Json gClock = Json::Object{
-      {"instance", instanceUuid_},
-      {"lamport", static_cast<double>(gSeq)},
-      {"step", static_cast<double>(gSeq)},
-    };
-    Json evalPayload = Json::Object{
-      {"request", Json::Object{
-        {"requestId", messageId},
-        {"sessionId", dispatchId},
-        {"nonce", ""},
-        {"timestampMs", static_cast<double>(unix_now_ms())},
-      }},
+      {"caller", request.at("caller").is_object() ? request.at("caller")
+                                                  : Json(Json::Object{{"service", "perception-engine"}})},
       {"target", Json::Object{{"agentId", agentId}, {"url", targetUrl}}},
+      {"prompt", Json::Object{{"text", prompt}}},
       {"extension", extension},
     };
-    EvalResult res = evaluate_policy(policy_, "steps/toolCallRequest", evalPayload, &gClock, nullptr, unix_now_ms());
-    preDecision = res.decision;
-    disp = preDecision.at("disposition").as_string();
-    record_disposition_metric_locked(disp);
-    openEntry = append_session_audit_locked(dispatchId, "steps/toolCallRequest", evalPayload, preDecision, gClock);
+    for (const char* hookName : kPreSendHooks) {
+      const std::string hook(hookName);
+      const long long seq = ++sequenceCounter_;
+      const Json clock = Json::Object{
+        {"instance", instanceUuid_},
+        {"lamport", static_cast<double>(seq)},
+        {"step", static_cast<double>(seq)},
+      };
+      Json::Object hookPayload = payload.object();
+      Json::Object req = hookPayload["request"].object();
+      req["requestId"] = messageId + ":" + hook;
+      hookPayload["request"] = Json(req);
+      const Json evalPayload(hookPayload);
+      EvalResult res = evaluate_policy(policy_, hook, evalPayload, &clock, nullptr, unix_now_ms());
+      preDecision = res.decision;
+      disp = preDecision.at("disposition").as_string();
+      record_disposition_metric_locked(disp);
+      openEntry = append_session_audit_locked(dispatchId, hook, evalPayload, preDecision, clock);
+      if (disp == "modify") {
+        payload = res.effectivePayload;
+        if (payload.at("prompt").is_object() && payload.at("prompt").at("text").is_string()) {
+          sendPrompt = payload.at("prompt").at("text").as_string();
+        }
+        continue;
+      }
+      if (disp == "deny" || disp == "ask" || disp == "defer") {
+        stopHook = hook;
+        break;
+      }
+    }
 
     if (disp == "ask") {
-      askId = "ask-" + std::to_string(gSeq);
+      askId = "ask-" + std::to_string(sequenceCounter_);
       Json askObj = Json::Object{
         {"askId", askId},
         {"dispatchId", dispatchId},
         {"sessionId", dispatchId},
-        {"hook", "steps/toolCallRequest"},
+        {"hook", stopHook},
         {"reason", preDecision.at("reason")},
         {"requestHash", openEntry.at("requestHash")},
         {"policyDigest", preDecision.at("policyDigest")},
@@ -1590,20 +1595,21 @@ Json A2AService::dispatch_a2a_uncounted(const Json& request,
     return Json::Object{
       {"dispatchId", dispatchId},
       {"status", "failed"},
-      {"error", "acs:deny:steps/toolCallRequest:" + preDecision.at("reason").as_string()},
+      {"error", "acs:deny:" + stopHook + ":" + preDecision.at("reason").as_string()},
       {"chainHash", openEntry.at("chainHash")},
       {"decision", preDecision},
     };
   }
-  if (disp == "ask") {
+  if (disp == "ask" || disp == "defer") {
     if (onDispatchStatus) onDispatchStatus(dispatchId, "parked");
-    return Json::Object{
+    Json::Object parked{
       {"dispatchId", dispatchId},
       {"status", "parked"},
-      {"askId", askId},
       {"chainHash", openEntry.at("chainHash")},
       {"decision", preDecision},
     };
+    if (disp == "ask") parked["askId"] = askId;
+    return Json(parked);
   }
 
   const Json rpcReq = Json::Object{
@@ -1615,7 +1621,7 @@ Json A2AService::dispatch_a2a_uncounted(const Json& request,
         {"messageId", messageId},
         {"role", "ROLE_USER"},
         {"contextId", contextId},
-        {"parts", Json::Array{Json::Object{{"text", prompt}}}},
+        {"parts", Json::Array{Json::Object{{"text", sendPrompt}}}},
         {"metadata", Json::Object{{kExtensionUri, extension}}},
       }},
       {"configuration", Json::Object{}},
