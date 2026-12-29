@@ -542,9 +542,10 @@ public:
           },
           [this]() { do_push(/*includeMachineResults=*/false, /*async=*/true); });
         mqttBridge->start();
+        size_t declared = declare_mqtt_sources(mqttBridge->registry());
         std::cerr << "MQTT bridge enabled — broker=" << envCfg->client.brokerHost
                   << ":" << envCfg->client.brokerPort
-                  << " mappings=" << mappingCount << "\n";
+                  << " mappings=" << mappingCount << " declared=" << declared << "\n";
       } catch (const std::exception& e) {
         std::cerr << "MQTT bridge failed to start: " << e.what() << "\n";
         mqttBridge.reset();
@@ -825,6 +826,7 @@ public:
         },
         [this]() { do_push(false, true); });
       mqttBridge->start();
+      declare_mqtt_sources(mqttBridge->registry());
       hub_broadcast(json::stringify(Json::Object{
         {"type", "mqtt-mappings-reloaded"},
         {"mappings", static_cast<double>(mqttBridge->registry().size())},
@@ -892,6 +894,7 @@ public:
           },
           [this]() { do_push(false, true); });
         mqttBridge->start();
+        declare_mqtt_sources(mqttBridge->registry());
         std::cerr << "MQTT bridge enabled via API — broker=" << brokerHost
                   << ":" << brokerPort << "\n";
       } catch (const std::exception& e) {
@@ -2895,6 +2898,31 @@ private:
   // design rule, MQTT-sourced signals enter via exactly the same path as
   // HTTP /api/signals — nothing downstream knows or cares that the values
   // came from an MQTT broker.
+  // Enabling the bridge is the MQTT integration registering, so it declares the
+  // sources its rules fix there and then, inactive, before any message
+  // (RealityEngine_CI#163 points 1 and 2a; #1199: cpp, lsp, rust and go used to
+  // create them on first signal only, so a voter's MQTT source count depended
+  // on what the broker happened to deliver). A source that already exists is
+  // left as it is. feed_mqtt_signal() then finds it by sensorId and earns its
+  // activity through update_sensor_value(). Returns how many were declared.
+  size_t declare_mqtt_sources(const mqtt::MappingRegistry& registry) {
+    size_t declared = 0;
+    std::lock_guard<std::mutex> lock(stateMutex);
+    for (const auto& d : registry.declarable_sources()) {
+      if (sensor_source_by_id(d.sensorId)) continue;
+      SourceConfig source;
+      source.kind = "sensor";
+      source.name = "mqtt:" + d.topic;
+      source.sensorId = d.sensorId;
+      source.region = { d.offset, d.length };
+      source.ttlMs = d.ttlMs > 0 ? d.ttlMs : 30000;
+      source.origin = "mqtt";
+      engine.add_source(source);
+      ++declared;
+    }
+    return declared;
+  }
+
   void feed_mqtt_signal(const std::string& sensorId,
                         int offset, int length,
                         const Vector& values,

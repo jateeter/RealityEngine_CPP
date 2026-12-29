@@ -102,6 +102,29 @@ void test_sensor_id_template() {
   }
 }
 
+// #1199: the rules that fix their own topic and id declare at enable.
+void test_declarable_sources() {
+  auto reg = registry_from_string(R"({"mappings":[
+    {"id":"fixed","topicFilter":"site/a/temp","sensorIdTemplate":"a.temp",
+     "region":{"offset":10,"length":2},"extract":{"type":"csv-float"},"ttlMs":5000},
+    {"id":"plus","topicFilter":"site/+/temp","sensorIdTemplate":"x.temp",
+     "region":{"offset":12,"length":1},"extract":{"type":"csv-float"}},
+    {"id":"hash","topicFilter":"site/#","sensorIdTemplate":"y.temp",
+     "region":{"offset":13,"length":1},"extract":{"type":"csv-float"}},
+    {"id":"capture","topicFilter":"site/b/temp","sensorIdTemplate":"b.{1}",
+     "region":{"offset":14,"length":1},"extract":{"type":"csv-float"}},
+    {"id":"bare","topicFilter":"site/c/temp",
+     "region":{"offset":15,"length":1},"extract":{"type":"csv-float"}}
+  ]})");
+  auto d = reg.declarable_sources();
+  EXPECT(d.size() == 2, "only rules fixing topic and id are declarable");
+  if (d.size() == 2) {
+    EXPECT(d[0].sensorId == "a.temp" && d[0].topic == "site/a/temp", "fixed rule: id and topic");
+    EXPECT(d[0].offset == 10 && d[0].length == 2 && d[0].ttlMs == 5000, "fixed rule: region and ttl");
+    EXPECT(d[1].sensorId == "site/c/temp", "an empty template resolves to the topic");
+  }
+}
+
 void test_sensor_id_template_empty() {
   auto reg = registry_from_string(R"({"mappings":[
     {"id":"flat","topicFilter":"sensors/temp",
@@ -487,6 +510,7 @@ int main() {
   test_topic_filter_first_match_wins();
   test_match_all_fan_out();
   test_sensor_id_template();
+  test_declarable_sources();
   test_sensor_id_template_empty();
   test_extract_csv_single();
   test_extract_csv_multi();
