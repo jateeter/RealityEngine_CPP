@@ -1120,6 +1120,7 @@ public:
     });
     server.route("PATCH", "/api/sources/:id", [this](const http::Request& req) {
       SourceConfig added;
+      bool reconciled = false;
       {
         std::lock_guard<std::mutex> lock(stateMutex);
         auto existing = engine.get_source(req.pathParams.at("id"));
@@ -1129,6 +1130,12 @@ public:
         // active source's activation instant across the patch, and removing it
         // first would make every PATCH a new activation and drop its
         // contention counters (ARBITER_CONTRACT.md §4.4b).
+        if (body.is_object() && body.object().count("reconcileExpired")) {
+          if (body.object().size() != 1 || !engine.reconcile_expired_source(existing->id, body.at("reconcileExpired")))
+            return http::error_response("Source reconciliation precondition failed", 409);
+          added = *engine.get_source(existing->id);
+          reconciled = true;
+        } else {
         auto updated = merge_source_patch(*existing, body);
         updated.id = req.pathParams.at("id");
         added = engine.add_source(updated);
@@ -1137,9 +1144,12 @@ public:
           auto paused = engine.get_source(updated.id);
           if (paused) added = *paused;
         }
+        }
       }
       broadcast_state();
-      return ok(Json::Object{{"source", to_json(added)}});
+      Json::Object response{{"source", to_json(added)}};
+      if (reconciled) response["reconciliation"] = Json::Object{{"version", 1}, {"scope", "SOURCE_REGION"}, {"cacheFence", true}, {"sensorWritesReplayed", 0}};
+      return ok(response);
     });
     // STT contention (ARBITER_CONTRACT.md §4.4b): the contended cells of the
     // most recent push assembly and cumulative per-source counters.

@@ -1254,6 +1254,7 @@ public:
   // Clear a source's stored active flag. Activation is earned through ingress;
   // deactivation is an operator action and is honoured directly (#43).
   bool deactivate_source(const std::string& id);
+  bool reconcile_expired_source(const std::string& id, const Json& expected);
   bool remove_source(const std::string& id);
   std::optional<SourceConfig> get_source(const std::string& id) const;
   std::vector<SourceConfig> get_sources() const;
@@ -1324,6 +1325,7 @@ private:
   std::map<std::string, Vector> walkState;
   int dimension = 256;
   Vector persistentVector;
+  std::set<int> retiredSourceCells;
 };
 
 // Loader options — `strictSta=true` runs the Single Transition Assumption
