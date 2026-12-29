@@ -153,8 +153,16 @@ private:
   long long mcpCallsTotal_ = 0;
   long long commitsAllowed_ = 0;
   long long commitsDenied_ = 0;
+  long long dispatchesDelivered_ = 0;
+  long long dispatchesParked_ = 0;
+  long long dispatchesFailed_ = 0;
+  long long ingressTotal_ = 0;
+  long long ingressCommitted_ = 0;
 
   void load_from_env();
+  Json dispatch_a2a_uncounted(const Json& request,
+                              const OutboundTransport& transport,
+                              const DispatchStatusCallback& onDispatchStatus);
   void record_disposition_metric_locked(const std::string& disposition);
   static bool is_non_neg_int(const Json& val);
   static std::string validate_frame_profile(const Json& ext);

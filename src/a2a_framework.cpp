@@ -673,6 +673,19 @@ Json A2AService::default_policy() {
     {"default", Json::Object{{"disposition", "allow"}, {"reason", "default-allow"}}},
     {"rules", Json::Array{
       Json::Object{
+        {"id", "ask-trigger-approval"},
+        {"hook", "steps/agentTrigger"},
+        {"when", Json::Object{
+          {"field", "extension.dispatch.requiresApproval"},
+          {"op", "eq"},
+          {"value", true},
+        }},
+        {"then", Json::Object{
+          {"disposition", "ask"},
+          {"reason", "requires-distinct-approver"},
+        }},
+      },
+      Json::Object{
         {"id", "ask-explicit-approval"},
         {"hook", "steps/userMessage"},
         {"when", Json::Object{
@@ -976,7 +989,7 @@ Json A2AService::status_json() const {
   for (const auto& [aid, _] : directoryAgents_) {
     agentIds.emplace_back(aid);
   }
-  return Json::Object{
+  Json::Object out{
     {"participation", enabled_ ? "active" : "not-active"},
     {"enabled", enabled_},
     {"reA2aVersion", kReA2aVersion},
@@ -997,6 +1010,11 @@ Json A2AService::status_json() const {
       {"mcpCallsTotal", static_cast<double>(mcpCallsTotal_)},
       {"commitsAllowed", static_cast<double>(commitsAllowed_)},
       {"commitsDenied", static_cast<double>(commitsDenied_)},
+      {"dispatchesDelivered", static_cast<double>(dispatchesDelivered_)},
+      {"dispatchesParked", static_cast<double>(dispatchesParked_)},
+      {"dispatchesFailed", static_cast<double>(dispatchesFailed_)},
+      {"ingressTotal", static_cast<double>(ingressTotal_)},
+      {"ingressCommitted", static_cast<double>(ingressCommitted_)},
     }},
     {"agbom", Json::Object{
       {"reA2aVersion", kReA2aVersion},
@@ -1006,9 +1024,14 @@ Json A2AService::status_json() const {
       {"directoryAgents", Json(agentIds)},
       {"mcpWrapped", true},
       {"boundaryTlsProfile", "re-transport-2026.11"},
+      // The negotiated protocol, beside the transport profile id above.
+      {"tlsProfile", "TLSv1.3"},
     }},
     {"instanceUuid", instanceUuid_},
   };
+  // Present only when a configured policy failed to load, never null (#1226).
+  if (!policyError_.empty()) out["policyError"] = policyError_;
+  return Json(out);
 }
 
 Json A2AService::list_asks(const std::string& statusFilter) const {
@@ -1294,6 +1317,7 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
       {"message", msg},
     };
     EvalResult res = evaluate_policy(policy_, hook, evalPayload, &clock, &replayCache_, unix_now_ms());
+    ++ingressTotal_;
     decision = res.decision;
     auditEntry = append_session_audit_locked(sessionId, hook, evalPayload, decision, clock);
     disposition = decision.at("disposition").as_string();
@@ -1325,6 +1349,7 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
       if (cDisp == "allow") {
         committed = true;
         ++commitsAllowed_;
+        ++ingressCommitted_;
       } else {
         ++commitsDenied_;
       }
@@ -1416,9 +1441,25 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
   return {200, jsonrpc_ok(rpcId, Json(okRes))};
 }
 
+// Every call counts once in dispatchesTotal and once in exactly one outcome,
+// by the status it returns, early refusals included (SURFACE_SPEC "A2A
+// Framework Surface", telemetry; RealityEngine_CI#1226).
 Json A2AService::dispatch_a2a(const Json& request,
                               const OutboundTransport& transport,
                               const DispatchStatusCallback& onDispatchStatus) {
+  Json out = dispatch_a2a_uncounted(request, transport, onDispatchStatus);
+  const std::string st = out.at("status").as_string();
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++dispatchesTotal_;
+  if (st == "delivered") ++dispatchesDelivered_;
+  else if (st == "parked" || st == "pending") ++dispatchesParked_;
+  else ++dispatchesFailed_;
+  return out;
+}
+
+Json A2AService::dispatch_a2a_uncounted(const Json& request,
+                                        const OutboundTransport& transport,
+                                        const DispatchStatusCallback& onDispatchStatus) {
   if (!request.is_object()) {
     return Json::Object{{"status", "failed"}, {"error", "dispatch request must be an object"}};
   }
@@ -1478,7 +1519,6 @@ Json A2AService::dispatch_a2a(const Json& request,
   std::string disp;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    ++dispatchesTotal_;
     const long long seq = ++sequenceCounter_;
     const Json clock = Json::Object{
       {"instance", instanceUuid_},
