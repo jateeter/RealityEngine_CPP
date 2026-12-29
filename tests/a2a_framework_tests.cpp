@@ -550,6 +550,54 @@ void test_k4_k6_k9_k10_k11_remainder() {
           st.at("agbom").at("mcpWrapped").as_bool() &&
           st.at("directory").at("agents").is_array(),
         "K9 status_json exposes telemetry counters, agbom, and directory agents");
+  const Json& tel = st.at("telemetry");
+  CHECK(tel.at("dispatchesTotal").as_number() ==
+            tel.at("dispatchesDelivered").as_number() + tel.at("dispatchesParked").as_number() +
+                tel.at("dispatchesFailed").as_number() &&
+          tel.at("dispatchesDelivered").as_number() >= 1 && tel.at("dispatchesParked").as_number() >= 2 &&
+          tel.at("dispatchesFailed").as_number() >= 1,
+        "#1226 every dispatch counts once in total and once in exactly one outcome");
+}
+
+std::string key_list(const Json& obj) {
+  std::string out;
+  for (const auto& [k, _] : obj.object()) out += (out.empty() ? "" : ",") + k;
+  return out;
+}
+
+// RealityEngine_CI#1226 (owner ruling 2026-12-29): the default policy is
+// A2A_FRAMEWORK_SPEC 7.2's document (golden vector V-G6), and a2a/status has
+// exactly SURFACE_SPEC's key sets.
+void test_default_policy_and_status_shape_1226() {
+  const Json def = A2AService::default_policy();
+  CHECK(policy_digest(def) == "f01637e5cc69704e65bab224499794708f55abb727ef1cdb955190055963d348",
+        "#1226 default policy digest is A2A_FRAMEWORK_SPEC 7.2's");
+  const Json clock = Json::Object{{"instance", "inst-cpp-1-0001"}, {"lamport", 300.0}, {"step", 1.0}};
+  for (const std::string hook : {"steps/agentTrigger", "steps/userMessage", "steps/toolCallRequest", "steps/memoryStore"}) {
+    for (const bool req : {true, false}) {
+      const Json payload = Json::Object{
+          {"request", Json::Object{{"requestId", "req-default"}, {"sessionId", "disp-default"}}},
+          {"caller", Json::Object{{"service", "localLangChainStack"}}},
+          {"extension", Json::Object{{"dispatch", Json::Object{{"dispatchId", "disp-default"}, {"requiresApproval", req}}}}},
+      };
+      const std::string want = req && hook != "steps/memoryStore" ? "ask" : "allow";
+      CHECK(evaluate_policy(def, hook, payload, &clock, nullptr, 0).decision.at("disposition").as_string() == want,
+            "#1226 default policy at " + hook + (req ? " (approval)" : " (no approval)"));
+    }
+  }
+
+  A2AService svc("inst-cpp-status-1226", 5300);
+  svc.set_policy(def);
+  const Json st = svc.status_json();
+  CHECK(key_list(st) == "a2aVersion,acsVersion,agbom,directory,enabled,instanceUuid,openSessions,participation,policyDigest,reA2aVersion,telemetry",
+        "#1226 status keys: " + key_list(st));
+  CHECK(key_list(st.at("agbom")) == "a2aVersion,acsVersion,boundaryTlsProfile,directoryAgents,mcpWrapped,policyDigest,reA2aVersion,tlsProfile",
+        "#1226 agbom keys: " + key_list(st.at("agbom")));
+  CHECK(key_list(st.at("telemetry")) == "commitsAllowed,commitsDenied,decisionsAllow,decisionsAsk,decisionsDeny,dispatchesDelivered,dispatchesFailed,dispatchesParked,dispatchesTotal,ingressCommitted,ingressTotal,mcpCallsTotal",
+        "#1226 telemetry keys: " + key_list(st.at("telemetry")));
+  svc.set_policy(Json::Object{{"rules", Json::Array{}}});
+  CHECK(svc.status_json().at("policyError").is_string(),
+        "#1226 policyError present once a configured policy fails to load");
 }
 
 } // namespace
@@ -559,6 +607,7 @@ int main() {
   test_policy_evaluation();
   test_k2_service_routes_and_asks();
   test_k4_k6_k9_k10_k11_remainder();
+  test_default_policy_and_status_shape_1226();
   std::cout << (failures ? "FAILED: " : "PASSED: ") << failures << " failure(s)\n";
   return failures ? 1 : 0;
 }
