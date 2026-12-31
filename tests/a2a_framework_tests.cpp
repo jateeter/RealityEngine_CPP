@@ -295,6 +295,58 @@ void test_k2_service_routes_and_asks() {
   auto [leakSt, leakBody] = svc.handle_rpc(headers, tokenLeakRpc);
   CHECK(leakSt == 400 && leakBody.at("error").is_object(), "Token leak in extension rejected 400");
 
+  // Extended AAUTH-17 V-X2 credential leak checks (keys, private JWK d, JWT/Bearer/sig=jwt; strings)
+  const std::vector<std::pair<std::string, Json>> vx2Cases{
+    {"legacy token in capabilityScope", Json::Object{{"frame", Json::Object{{"capabilityScope", Json::Object{{"token", "secret-bearer-leak"}}}}}}},
+    {"legacy accessToken", Json::Object{{"frame", Json::Object{{"accessToken", "opaque-access-leak"}}}}},
+    {"signature-key header", Json::Object{{"frame", Json::Object{{"signature-key", "sig=jwt; jwt=\"eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln\""}}}}},
+    {"aauthAccess key", Json::Object{{"frame", Json::Object{{"capabilityScope", Json::Object{{"aauthAccess", "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln"}}}}}}},
+    {"signature-input key", Json::Object{{"dispatch", Json::Object{{"signature-input", "sig=(\"@method\")"}}}}},
+    {"private_key key", Json::Object{{"dispatch", Json::Object{{"private_key", "raw-key"}}}}},
+    {"private JWK kty+d", Json::Object{{"dispatch", Json::Object{{"jwk", Json::Object{{"kty", "OKP"}, {"crv", "Ed25519"}, {"x", "pub"}, {"d", "priv"}}}}}}},
+    {"Authorization header", Json::Object{{"headers", Json::Object{{"Authorization", "Bearer leaked-header"}}}}},
+    {"compact JWT in innocent string", Json::Object{{"dispatch", Json::Object{{"note", "prefix eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln suffix"}}}}},
+    {"Bearer string in innocent field", Json::Object{{"dispatch", Json::Object{{"note", "Bearer leaked-value"}}}}},
+    {"sig=jwt; in innocent field", Json::Object{{"dispatch", Json::Object{{"note", "sig=jwt; jwt=\"abc\""}}}}},
+  };
+  for (const auto& [label, extPayload] : vx2Cases) {
+    const Json rpc = Json::Object{
+      {"jsonrpc", "2.0"},
+      {"id", "rpc-vx2"},
+      {"method", "message/send"},
+      {"params", Json::Object{
+        {"message", Json::Object{
+          {"messageId", "m-vx2"},
+          {"contextId", "sess-vx2"},
+          {"metadata", Json::Object{{kExtensionUri, extPayload}}},
+        }},
+      }},
+    };
+    auto [st, b] = svc.handle_rpc(headers, rpc);
+    CHECK(st == 400 && b.at("error").is_object() &&
+          b.at("error").at("message").as_string() == "token_in_extension_forbidden",
+          ("V-X2 rejected 400 token_in_extension_forbidden: " + label).c_str());
+  }
+  // Public JWK (kty without d) and clean capabilityScope must pass
+  const Json cleanRpc = Json::Object{
+    {"jsonrpc", "2.0"},
+    {"id", "rpc-vx2-clean"},
+    {"method", "message/send"},
+    {"params", Json::Object{
+      {"message", Json::Object{
+        {"messageId", "m-vx2-clean"},
+        {"contextId", "sess-vx2-clean"},
+        {"metadata", Json::Object{{kExtensionUri, Json::Object{
+          {"profile", Json::Array{"dispatch", "frame"}},
+          {"dispatch", Json::Object{{"dispatchId", "d-clean"}, {"jwk", Json::Object{{"kty", "OKP"}, {"crv", "Ed25519"}, {"x", "example-public-x"}}}}},
+          {"frame", Json::Object{{"assetId", "asset-1"}, {"continuation", Json::Object{{"continuationId", "k-1"}, {"generation", 1.0}}}, {"echo", Json::Object{{"tag", "e1"}}}, {"capabilityScope", Json::Object{{"frameId", "asset-1"}, {"scopes", Json::Array{"pod:read"}}}}}},
+        }}}},
+      }},
+    }},
+  };
+  auto [cleanSt, cleanBody] = svc.handle_rpc(headers, cleanRpc);
+  CHECK(cleanSt == 200 && cleanBody.at("result").is_object(), "Clean extension with public JWK (no d) passes V-X2");
+
   // Allow roundtrip
   const Json extAllow = Json::Object{
     {"dispatch", Json::Object{{"dispatchId", "disp-allow-1"}, {"instanceUuid", "inst-pe-test-0001"}}},

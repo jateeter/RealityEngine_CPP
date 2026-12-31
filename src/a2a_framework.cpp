@@ -1079,7 +1079,60 @@ Json A2AService::append_session_audit_locked(const std::string& sessionId,
   return entry;
 }
 
+namespace {
+
+bool is_word_ascii(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+bool is_b64u_ascii(unsigned char c) {
+  return is_word_ascii(c) || c == '-';
+}
+
+bool contains_compact_jwt(const std::string& s) {
+  const size_t n = s.size();
+  for (size_t i = 0; i + 7 < n; ++i) {
+    if (s[i] != 'e' || s[i + 1] != 'y' || s[i + 2] != 'J') continue;
+    if (i > 0 && is_word_ascii(static_cast<unsigned char>(s[i - 1]))) continue;
+    size_t p = i + 3;
+    const size_t p1Start = p;
+    while (p < n && is_b64u_ascii(static_cast<unsigned char>(s[p]))) ++p;
+    if (p == p1Start || p >= n || s[p] != '.') continue;
+    ++p;
+    const size_t p2Start = p;
+    while (p < n && is_b64u_ascii(static_cast<unsigned char>(s[p]))) ++p;
+    if (p == p2Start || p >= n || s[p] != '.') continue;
+    ++p;
+    const size_t p3Start = p;
+    while (p < n && is_b64u_ascii(static_cast<unsigned char>(s[p]))) ++p;
+    if (p == p3Start) continue;
+    if (p == n || !is_b64u_ascii(static_cast<unsigned char>(s[p]))) return true;
+  }
+  return false;
+}
+
+bool is_forbidden_extension_key(const std::string& kl) {
+  static const std::set<std::string> kForbidden{
+    "token", "bearertoken", "bearer_token", "bearer-token",
+    "accesstoken", "access_token", "access-token", "authorization",
+    "aauthtoken", "aauth_token", "aauth-token",
+    "aauthaccess", "aauth_access", "aauth-access",
+    "signature-key", "signaturekey", "signature_key",
+    "signature-input", "signatureinput", "signature_input",
+    "privatekey", "private_key",
+  };
+  return kForbidden.count(kl) > 0;
+}
+
+} // namespace
+
 bool A2AService::contains_forbidden_token_key(const Json& node) {
+  if (node.is_string()) {
+    const std::string& s = node.as_string();
+    if (contains_compact_jwt(s)) return true;
+    const std::string low = lower_ascii(s);
+    return low.find("bearer ") != std::string::npos || low.find("sig=jwt;") != std::string::npos;
+  }
   if (node.is_array()) {
     for (const auto& item : node.array()) {
       if (contains_forbidden_token_key(item)) return true;
@@ -1087,9 +1140,10 @@ bool A2AService::contains_forbidden_token_key(const Json& node) {
     return false;
   }
   if (!node.is_object()) return false;
-  for (const auto& [k, v] : node.object()) {
-    const std::string kl = lower_ascii(k);
-    if (kl == "token" || kl == "bearertoken" || kl == "accesstoken" || kl == "authorization") {
+  const auto& obj = node.object();
+  if (obj.count("kty") > 0 && obj.count("d") > 0) return true;
+  for (const auto& [k, v] : obj) {
+    if (is_forbidden_extension_key(lower_ascii(k))) {
       return true;
     }
     if (contains_forbidden_token_key(v)) return true;
