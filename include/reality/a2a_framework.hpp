@@ -79,12 +79,21 @@ EvalResult evaluate_policy(const std::optional<Json>& policy,
                            long long deferMaxMs = 86400000,
                            const std::string& simulateError = "");
 
+struct OriginAttribution {
+  bool foreignOrigin = false;
+  std::string originInstance;
+  std::string originUuid;
+  std::string agentSub;
+  std::string error;
+};
+
 // ── In-Process K2 A2A Service ───────────────────────────────────────────────
 
 class A2AService {
 public:
   using DispatchStatusCallback = std::function<void(const std::string& dispatchId, const std::string& status)>;
   using CommitIngressCallback = std::function<void(const Json& values, const Json& extension)>;
+  using AttributedCommitIngressCallback = std::function<void(const Json& values, const Json& extension, const OriginAttribution& origin)>;
   using OutboundTransport = std::function<std::pair<int, Json>(
     const std::string& url,
     const std::map<std::string, std::string>& headers,
@@ -105,6 +114,8 @@ public:
   Json agent_card(const std::string& baseUrl) const;
   Json status_json() const;
   Json list_asks(const std::string& statusFilter = "") const;
+  Json inbound_frames_json() const;
+  OriginAttribution resolve_origin_attribution(const std::map<std::string, std::string>& headers) const;
 
   std::pair<int, Json> resolve_ask(const std::string& askId,
                                    const Json& body,
@@ -113,7 +124,8 @@ public:
   std::pair<int, Json> handle_rpc(const std::map<std::string, std::string>& headers,
                                   const Json& body,
                                   const DispatchStatusCallback& onDispatchStatus = {},
-                                  const CommitIngressCallback& onCommitIngress = {});
+                                  const CommitIngressCallback& onCommitIngress = {},
+                                  const AttributedCommitIngressCallback& onAttributedCommitIngress = {});
 
   Json dispatch_a2a(const Json& request,
                     const OutboundTransport& transport = {},
@@ -145,6 +157,8 @@ private:
   std::vector<std::string> askOrder_;
   std::map<std::string, Json> tasks_;
   std::vector<std::string> taskOrder_;
+  std::map<std::string, Json> inboundFrames_;
+  std::vector<std::string> inboundFrameOrder_;
   long long sequenceCounter_ = 0;
   long long dispatchesTotal_ = 0;
   long long decisionsAllow_ = 0;

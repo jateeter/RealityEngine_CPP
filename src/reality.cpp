@@ -2629,6 +2629,16 @@ SourceConfig PerceptionEngine::add_source(SourceConfig source) {
   } else {
     source.active = true;
   }
+  // Ownership isolation (AAUTH-16): foreign-origin and locally owned sources
+  // (or sources from distinct foreign instances) never merge or overwrite each
+  // other even if addressed by the same id.
+  if (auto prev = sources.find(source.id); prev != sources.end()) {
+    if (prev->second.foreignOrigin != source.foreignOrigin ||
+        prev->second.originInstance != source.originInstance) {
+      throw std::invalid_argument(
+        "source_ownership_conflict: foreign-origin and locally owned sources cannot merge or overwrite");
+    }
+  }
   // Activation instant (ARBITER_CONTRACT.md §4.4b). A source that was already
   // active and stays active — a PATCH, a re-registration — keeps its claim; any
   // other registration is a new activation, stamped with the current transition.
@@ -2649,6 +2659,87 @@ SourceConfig PerceptionEngine::add_source(SourceConfig source) {
   testStep[source.id] = 0;
   if (source.pattern == SimPattern::RandomWalk) walkState[source.id] = Vector(static_cast<size_t>(source.region.length), source.dcOffset);
   return source;
+}
+
+std::optional<SourceConfig> PerceptionEngine::register_a2a_ingress_source(const Json& values,
+                                                                          const Json& ext,
+                                                                          const std::string& originInstance,
+                                                                          bool foreignOrigin) {
+  if (!values.is_object()) return std::nullopt;
+  Vector nums;
+  for (const auto& [_, v] : values.object()) {
+    if (v.is_number() && !v.is_bool()) {
+      nums.push_back(v.as_number());
+    } else if (v.is_array()) {
+      for (const auto& el : v.array()) {
+        if (el.is_number() && !el.is_bool()) nums.push_back(el.as_number());
+      }
+    }
+  }
+  if (nums.empty()) return std::nullopt;
+
+  auto pick_str = [](const Json& obj, const std::string& key) -> std::string {
+    if (!obj.is_object()) return "";
+    const Json& v = obj.at(key);
+    return v.is_string() ? v.as_string() : "";
+  };
+  const Json& extDispatch = ext.is_object() ? ext.at("dispatch") : Json(nullptr);
+  const Json& extFrame = ext.is_object() ? ext.at("frame") : Json(nullptr);
+  std::string baseId = pick_str(extDispatch, "sensorId");
+  if (baseId.empty()) baseId = pick_str(extFrame, "assetId");
+  if (baseId.empty()) baseId = pick_str(extDispatch, "dispatchId");
+  if (baseId.empty()) baseId = "a2a-ingress";
+
+  RegionMapping region{0, static_cast<int>(nums.size())};
+  const Json& regObj = (extDispatch.is_object() && extDispatch.at("region").is_object())
+    ? extDispatch.at("region")
+    : (extFrame.is_object() && extFrame.at("region").is_object() ? extFrame.at("region") : Json(nullptr));
+  if (regObj.is_object()) {
+    const int off = static_cast<int>(regObj.at("offset").as_number(0.0));
+    const int len = static_cast<int>(regObj.at("length").as_number(0.0));
+    if (off >= 0 && len > 0) region = RegionMapping{off, len};
+  }
+  long ttlMs = 30000;
+  if (extDispatch.is_object() && extDispatch.at("ttlMs").is_number()) {
+    const long t = static_cast<long>(extDispatch.at("ttlMs").as_number());
+    if (t > 0) ttlMs = t;
+  }
+
+  SourceConfig src;
+  src.kind = "sensor";
+  src.region = region;
+  src.lastValue = nums;
+  src.lastUpdated = now_ms();
+  src.ttlMs = ttlMs;
+  src.causedBy = currentRequestClock;
+
+  if (foreignOrigin && !originInstance.empty()) {
+    std::string originUuid = originInstance;
+    const std::string prefix = "urn:uuid:";
+    if (originUuid.size() > prefix.size()) {
+      std::string head = originUuid.substr(0, prefix.size());
+      std::transform(head.begin(), head.end(), head.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (head == prefix) originUuid = originUuid.substr(prefix.size());
+    }
+    std::transform(originUuid.begin(), originUuid.end(), originUuid.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string scoped = "foreign:" + originUuid + ":" + baseId;
+    src.id = scoped;
+    src.sensorId = scoped;
+    src.name = scoped;
+    src.origin = "a2a.foreign." + originUuid;
+    src.originInstance = "urn:uuid:" + originUuid;
+    src.foreignOrigin = true;
+  } else {
+    src.id = baseId;
+    src.sensorId = baseId;
+    src.name = "a2a:" + baseId;
+    src.origin = "a2a";
+    src.originInstance.clear();
+    src.foreignOrigin = false;
+  }
+  return add_source(src);
 }
 bool PerceptionEngine::remove_source(const std::string& id) { testStep.erase(id); walkState.erase(id); contentionCounters.erase(id); return sources.erase(id) > 0; }
 std::optional<SourceConfig> PerceptionEngine::get_source(const std::string& id) const {
@@ -3665,6 +3756,8 @@ Json to_json(const SourceConfig& s, long long now) {
   } else if (s.kind == "sensor") {
     o["sensorId"] = s.sensorId; o["lastValue"] = json::numbers(s.lastValue); o["lastUpdated"] = s.lastUpdated ? Json(static_cast<double>(*s.lastUpdated)) : Json(nullptr); o["ttlMs"] = static_cast<double>(s.ttlMs);
     if (!s.origin.empty()) o["origin"] = s.origin;
+    if (!s.originInstance.empty()) o["originInstance"] = s.originInstance;
+    if (s.foreignOrigin) o["foreignOrigin"] = true;
   } else {
     o["pattern"] = to_string(s.pattern); o["frequency"] = s.frequency; o["amplitude"] = s.amplitude; o["dcOffset"] = s.dcOffset;
   }

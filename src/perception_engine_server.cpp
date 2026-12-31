@@ -718,7 +718,11 @@ public:
       auto cb = [this](const std::string& dispatchId, const std::string& st) {
         (void)update_dispatch_record(dispatchId, Json::Object{{"status", st}});
       };
-      auto [status, body] = a2aService.handle_rpc(req.headers, parse_body(req), cb);
+      auto commitCb = [this](const Json& values, const Json& ext, const reality::a2a::OriginAttribution& origin) {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        (void)engine.register_a2a_ingress_source(values, ext, origin.originInstance, origin.foreignOrigin);
+      };
+      auto [status, body] = a2aService.handle_rpc(req.headers, parse_body(req), cb, {}, commitCb);
       return http::json_response(json::stringify(body), status);
     });
     server.route("GET", "/api/integrations/a2a/status", [this](const http::Request&) {
