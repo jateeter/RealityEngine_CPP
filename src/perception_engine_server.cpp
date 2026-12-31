@@ -2554,6 +2554,9 @@ private:
           {"provider", "ollama"},
           {"agent", record.target.empty() ? "ollama" : record.target},
           {"sourceMappingId", sourceMappingId},
+          // Top level, where completion_caused_by reads it: inside metadata it
+          // named nothing, and this commit reported causedBy null (CI#916).
+          {"dispatchId", dispatchId},
           {"correlationId", record.correlationId},
           {"envelopeId", record.envelopeId},
           {"completionId", make_id("ollama-completion")},
@@ -2708,6 +2711,9 @@ private:
           {"provider", "openai"},
           {"agent", record.target.empty() ? "openai" : record.target},
           {"sourceMappingId", sourceMappingId},
+          // Top level, where completion_caused_by reads it: inside metadata it
+          // named nothing, and this commit reported causedBy null (CI#916).
+          {"dispatchId", dispatchId},
           {"correlationId", record.correlationId},
           {"envelopeId", record.envelopeId},
           {"completionId", response.at("id").as_string(make_id("openai-completion"))},
