@@ -1,4 +1,5 @@
 #include "reality/a2a_framework.hpp"
+#include "reality/reality.hpp"
 #include "reality/kline.hpp"
 
 #include <cstdlib>
@@ -733,6 +734,214 @@ void test_default_policy_and_status_shape_1226() {
         "#1226 policyError present once a configured policy fails to load");
 }
 
+void test_aauth_16_foreign_origin_attribution_287() {
+  const std::string ownUuid = "11111111-1111-4111-8111-111111111111";
+  const std::string foreignUuidA = "22222222-2222-4222-8222-222222222222";
+  const std::string foreignUrnA = "urn:uuid:" + foreignUuidA;
+  const std::string foreignUuidB = "33333333-3333-4333-8333-333333333333";
+  const std::string foreignUrnB = "urn:uuid:" + foreignUuidB;
+
+  A2AService svc(ownUuid, 5300);
+  svc.set_policy(A2AService::default_policy());
+  reality::PerceptionEngine pe;
+
+  // Seed a locally owned Source with id/sensorId "asset-shared"
+  reality::SourceConfig localSeed;
+  localSeed.kind = "sensor";
+  localSeed.id = "asset-shared";
+  localSeed.sensorId = "asset-shared";
+  localSeed.name = "local-asset-shared";
+  localSeed.region = {0, 1};
+  localSeed.lastValue = {0.9};
+  localSeed.lastUpdated = reality::now_ms();
+  localSeed.ttlMs = 30000;
+  localSeed.origin = "localai";
+  pe.add_source(localSeed);
+
+  auto makeRpc = [](const std::string& id, const std::string& assetId, const std::string& contId,
+                    double gen, const std::string& frameInst, double val, bool reqApproval = false) {
+    Json::Object dispatchObj{
+      {"dispatchId", "disp-" + id},
+      {"sensorId", assetId},
+      {"requiresApproval", reqApproval},
+    };
+    Json::Object frameObj{
+      {"assetId", assetId},
+      {"instanceUuid", frameInst},
+      {"continuation", Json::Object{{"continuationId", contId}, {"generation", gen}}},
+    };
+    return Json(Json::Object{
+      {"jsonrpc", "2.0"},
+      {"id", id},
+      {"method", "SendMessage"},
+      {"params", Json::Object{
+        {"message", Json::Object{
+          {"messageId", "m-" + id},
+          {"contextId", "sess-shared"},
+          {"parts", Json::Array{Json::Object{{"data", Json::Object{{"values", Json::Object{{"score", val}}}}}}}},
+          {"metadata", Json::Object{{kExtensionUri, Json::Object{
+            {"profile", Json::Array{"dispatch", "frame"}},
+            {"dispatch", Json(dispatchObj)},
+            {"frame", Json(frameObj)},
+          }}}},
+        }},
+      }},
+    });
+  };
+
+  auto commitCb = [&](const Json& values, const Json& ext, const OriginAttribution& origin) {
+    (void)pe.register_a2a_ingress_source(values, ext, origin.originInstance, origin.foreignOrigin);
+  };
+
+  // 1. Own-instance ingress (no X-AAuth-Origin-Instance)
+  const std::map<std::string, std::string> localHdrs{
+    {"A2A-Version", "1.0"},
+    {"A2A-Extensions", kExtensionUri},
+    {"X-AAuth-Verified", "true"},
+  };
+  auto [localSt, localRes] = svc.handle_rpc(
+    localHdrs, makeRpc("local-1", "asset-local", "k-1", 1.0, ownUuid, 0.75), {}, {}, commitCb);
+  CHECK(localSt == 200, "#287 own-instance ingress returns 200");
+  CHECK(!localRes.at("result").object().count("foreignOrigin"), "#287 own-instance omits foreignOrigin");
+  auto localSrc = pe.get_source("asset-local");
+  CHECK(localSrc.has_value() && !localSrc->foreignOrigin && localSrc->origin == "a2a",
+        "#287 own-instance registers local Source");
+
+  // Also record a local frame for "asset-shared:k-1" at generation 1
+  auto [localSharedSt, _ls] = svc.handle_rpc(
+    localHdrs, makeRpc("local-shared", "asset-shared", "k-1", 1.0, ownUuid, 0.9), {}, {}, {});
+  CHECK(localSharedSt == 200, "#287 local frame for asset-shared recorded");
+
+  // 2. Unverified X-AAuth-Origin-Instance (X-AAuth-Verified missing or false) MUST be ignored
+  const std::map<std::string, std::string> unverifiedHdrs{
+    {"A2A-Version", "1.0"},
+    {"A2A-Extensions", kExtensionUri},
+    {"X-AAuth-Origin-Instance", foreignUrnA},
+  };
+  auto [unvSt, unvRes] = svc.handle_rpc(
+    unverifiedHdrs, makeRpc("unv-1", "asset-unv", "k-unv", 1.0, ownUuid, 0.5), {}, {}, commitCb);
+  CHECK(unvSt == 200 && !unvRes.at("result").object().count("foreignOrigin"),
+        "#287 unverified X-AAuth-Origin-Instance is ignored");
+
+  // 3. Verified self-URN is treated as own-instance, not foreign
+  const std::map<std::string, std::string> selfHdrs{
+    {"A2A-Version", "1.0"},
+    {"A2A-Extensions", kExtensionUri},
+    {"X-AAuth-Verified", "true"},
+    {"X-AAuth-Origin-Instance", "urn:uuid:" + ownUuid},
+  };
+  auto [selfSt, selfRes] = svc.handle_rpc(
+    selfHdrs, makeRpc("self-1", "asset-self", "k-self", 1.0, ownUuid, 0.4), {}, {}, commitCb);
+  CHECK(selfSt == 200 && !selfRes.at("result").object().count("foreignOrigin"),
+        "#287 verified self-URN treated as own-instance");
+
+  // 4. Verified malformed X-AAuth-Origin-Instance refused 400
+  const std::map<std::string, std::string> badOriginHdrs{
+    {"A2A-Version", "1.0"},
+    {"A2A-Extensions", kExtensionUri},
+    {"X-AAuth-Verified", "true"},
+    {"X-AAuth-Origin-Instance", "not-a-valid-urn"},
+  };
+  auto [badSt, badRes] = svc.handle_rpc(
+    badOriginHdrs, makeRpc("bad-1", "asset-bad", "k-bad", 1.0, ownUuid, 0.1), {}, {}, commitCb);
+  CHECK(badSt == 400 && badRes.at("error").at("message").as_string() == "invalid_origin_instance",
+        "#287 malformed verified X-AAuth-Origin-Instance refused 400");
+
+  // 5. Verified cross-instance ingress with colliding assetId/sensorId/continuationId
+  const std::map<std::string, std::string> foreignHdrsA{
+    {"A2A-Version", "1.0"},
+    {"A2A-Extensions", kExtensionUri},
+    {"X-AAuth-Verified", "true"},
+    {"X-AAuth-Origin-Instance", foreignUrnA},
+    {"X-AAuth-Agent-Sub", "aauth:peer@agents.realityengine.local"},
+  };
+  const std::string preservedFrameInst = "44444444-4444-4444-8444-444444444444";
+  auto [fStA, fResA] = svc.handle_rpc(
+    foreignHdrsA, makeRpc("foreign-a", "asset-shared", "k-1", 9.0, preservedFrameInst, 0.2), {}, {}, commitCb);
+  CHECK(fStA == 200, "#287 verified foreign ingress returns 200");
+  CHECK(fResA.at("result").at("foreignOrigin").as_bool() &&
+        fResA.at("result").at("originInstance").as_string() == foreignUrnA,
+        "#287 result attributed to foreign instance URN");
+  const Json& fTask = fResA.at("result").at("task");
+  CHECK(fTask.at("foreignOrigin").as_bool() &&
+        fTask.at("originInstance").as_string() == foreignUrnA,
+        "#287 task attributed to foreign instance URN");
+  // Frame members preserved byte-identical (no rewriting of instanceUuid or continuation)
+  const Json& artExt = fTask.at("artifacts").array()[0].at("metadata").at(kExtensionUri);
+  CHECK(artExt.at("frame").at("instanceUuid").as_string() == preservedFrameInst &&
+        artExt.at("frame").at("continuation").at("continuationId").as_string() == "k-1" &&
+        artExt.at("frame").at("continuation").at("generation").as_number() == 9.0,
+        "#287 re-a2a-v0.1 frame members preserved unchanged");
+
+  // Local Source untouched, foreign Source isolated and attributed
+  auto stillLocal = pe.get_source("asset-shared");
+  CHECK(stillLocal.has_value() && !stillLocal->foreignOrigin &&
+        stillLocal->origin == "localai" && stillLocal->lastValue == reality::Vector{0.9},
+        "#287 local Source not overwritten by colliding foreign ingress");
+  const std::string expectedForeignSrcId = "foreign:" + foreignUuidA + ":asset-shared";
+  auto foreignSrcA = pe.get_source(expectedForeignSrcId);
+  CHECK(foreignSrcA.has_value() && foreignSrcA->foreignOrigin &&
+        foreignSrcA->originInstance == foreignUrnA &&
+        foreignSrcA->origin == ("a2a.foreign." + foreignUuidA) &&
+        foreignSrcA->lastValue == reality::Vector{0.2},
+        "#287 foreign Source registered isolated with foreignOrigin + originInstance");
+
+  // Ownership conflict guard: direct overwrite of local Source with foreign Source refused
+  bool threwConflict = false;
+  try {
+    reality::SourceConfig conflicting = *foreignSrcA;
+    conflicting.id = "asset-shared";
+    pe.add_source(conflicting);
+  } catch (const std::invalid_argument&) {
+    threwConflict = true;
+  }
+  CHECK(threwConflict, "#287 PerceptionEngine::add_source refuses local/foreign ownership conflict");
+
+  // Frame isolation: local frame and foreign frame coexist without merging/overwriting
+  const Json frames = svc.inbound_frames_json();
+  const Json& localFrameRec = frames.at("local:asset-shared:k-1");
+  const Json& foreignFrameRec = frames.at("foreign:" + foreignUrnA + ":asset-shared:k-1");
+  CHECK(localFrameRec.at("ownerInstance").as_string() == ownUuid &&
+        !localFrameRec.at("foreignOrigin").as_bool() &&
+        localFrameRec.at("frame").at("continuation").at("generation").as_number() == 1.0,
+        "#287 local frame untouched by colliding foreign frame");
+  CHECK(foreignFrameRec.at("ownerInstance").as_string() == foreignUrnA &&
+        foreignFrameRec.at("originInstance").as_string() == foreignUrnA &&
+        foreignFrameRec.at("foreignOrigin").as_bool() &&
+        foreignFrameRec.at("frame").at("instanceUuid").as_string() == preservedFrameInst &&
+        foreignFrameRec.at("frame").at("continuation").at("generation").as_number() == 9.0,
+        "#287 foreign frame isolated and preserved unchanged");
+
+  // Ask attribution for foreign ingress: preparer is foreign URN, never own instanceUuid
+  auto [askSt, askRes] = svc.handle_rpc(
+    foreignHdrsA, makeRpc("foreign-ask", "asset-ask", "k-ask", 2.0, preservedFrameInst, 0.3, true));
+  CHECK(askSt == 200 && askRes.at("result").at("originInstance").as_string() == foreignUrnA,
+        "#287 foreign ask attributed to foreign instance URN");
+  const Json pending = svc.list_asks("pending");
+  bool foundForeignAsk = false;
+  for (const auto& a : pending.at("asks").array()) {
+    if (a.at("askId").as_string() == askRes.at("result").at("askId").as_string()) {
+      foundForeignAsk = (a.at("preparer").as_string() == foreignUrnA &&
+                         a.at("originInstance").as_string() == foreignUrnA &&
+                         a.at("foreignOrigin").as_bool());
+    }
+  }
+  CHECK(foundForeignAsk, "#287 ask preparer and originInstance use foreign URN, never own instanceUuid");
+
+  // Second foreign instance isolated from first foreign instance and local
+  const std::map<std::string, std::string> foreignHdrsB{
+    {"A2A-Version", "1.0"},
+    {"A2A-Extensions", kExtensionUri},
+    {"X-AAuth-Verified", "true"},
+    {"X-AAuth-Origin-Instance", foreignUrnB},
+  };
+  auto [fStB, _fb] = svc.handle_rpc(
+    foreignHdrsB, makeRpc("foreign-b", "asset-shared", "k-1", 12.0, foreignUuidB, 0.6), {}, {}, commitCb);
+  CHECK(fStB == 200 && pe.get_source("foreign:" + foreignUuidB + ":asset-shared").has_value() &&
+        pe.get_source(expectedForeignSrcId)->lastValue == reality::Vector{0.2},
+        "#287 distinct foreign instances remain isolated from each other and local");
+}
+
 } // namespace
 
 int main() {
@@ -742,6 +951,7 @@ int main() {
   test_k4_k6_k9_k10_k11_remainder();
   test_default_policy_and_status_shape_1226();
   test_egress_pre_send_sequence_1229();
+  test_aauth_16_foreign_origin_attribution_287();
   std::cout << (failures ? "FAILED: " : "PASSED: ") << failures << " failure(s)\n";
   return failures ? 1 : 0;
 }

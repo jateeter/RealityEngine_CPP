@@ -1181,9 +1181,15 @@ struct SourceConfig {
   std::optional<long long> lastUpdated;
   long ttlMs = 5000;
   // Provenance — which integration feeds this source ("mqtt", "openclaw",
-  // "ollama", "healthkit", "carekit", "localai", "signal").  Empty for
-  // manually created sources; omitted from JSON when unset.
+  // "ollama", "healthkit", "carekit", "localai", "signal", "a2a",
+  // "a2a.foreign.<uuid>").  Empty for manually created sources; omitted from
+  // JSON when unset.
   std::string origin;
+  // Cross-instance AAuth attribution (AAUTH-16): verified foreign instance URN
+  // (`urn:uuid:<origin_uuid>`) and isolation marker. Omitted from JSON when
+  // unset / local.
+  std::string originInstance;
+  bool foreignOrigin = false;
   // Activation instant: the globalStep at which this source last became
   // active (ARBITER_CONTRACT.md §4.4b). Within a composition tier the source
   // activated earliest keeps a contended cell. Not serialised on the source
@@ -1251,6 +1257,10 @@ public:
   long long globalStep = 0;
 
   SourceConfig add_source(SourceConfig source);
+  std::optional<SourceConfig> register_a2a_ingress_source(const Json& values,
+                                                          const Json& ext,
+                                                          const std::string& originInstance = "",
+                                                          bool foreignOrigin = false);
   // Clear a source's stored active flag. Activation is earned through ingress;
   // deactivation is an operator action and is honoured directly (#43).
   bool deactivate_source(const std::string& id);

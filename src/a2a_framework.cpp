@@ -1242,10 +1242,74 @@ std::pair<int, Json> A2AService::resolve_ask(const std::string& askId,
   return {200, Json::Object{{"success", true}, {"ask", updatedAsk}}};
 }
 
+Json A2AService::inbound_frames_json() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Json::Object out;
+  for (const auto& [k, v] : inboundFrames_) {
+    out[k] = v;
+  }
+  return Json(out);
+}
+
+OriginAttribution A2AService::resolve_origin_attribution(const std::map<std::string, std::string>& headers) const {
+  OriginAttribution attr;
+  auto trim_copy = [](std::string s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+  };
+  auto is_uuid = [](const std::string& u) -> bool {
+    if (u.size() != 36) return false;
+    for (size_t i = 0; i < 36; ++i) {
+      if (i == 8 || i == 13 || i == 18 || i == 23) {
+        if (u[i] != '-') return false;
+      } else if (!std::isxdigit(static_cast<unsigned char>(u[i]))) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto verifiedOpt = header_ci(headers, "x-aauth-verified");
+  if (!verifiedOpt || lower_ascii(trim_copy(*verifiedOpt)) != "true") {
+    return attr;
+  }
+  if (auto subOpt = header_ci(headers, "x-aauth-agent-sub")) {
+    attr.agentSub = trim_copy(*subOpt);
+  }
+  auto originOpt = header_ci(headers, "x-aauth-origin-instance");
+  if (!originOpt) return attr;
+  const std::string raw = trim_copy(*originOpt);
+  if (raw.empty()) return attr;
+  const std::string low = lower_ascii(raw);
+  const std::string prefix = "urn:uuid:";
+  if (low.size() != prefix.size() + 36 || low.rfind(prefix, 0) != 0) {
+    attr.error = "invalid_origin_instance";
+    return attr;
+  }
+  const std::string uuid = low.substr(prefix.size());
+  if (!is_uuid(uuid)) {
+    attr.error = "invalid_origin_instance";
+    return attr;
+  }
+  std::string ownUuid = lower_ascii(trim_copy(instanceUuid_));
+  if (ownUuid.rfind(prefix, 0) == 0) ownUuid = ownUuid.substr(prefix.size());
+  if (uuid == ownUuid) {
+    return attr;
+  }
+  attr.foreignOrigin = true;
+  attr.originUuid = uuid;
+  attr.originInstance = prefix + uuid;
+  return attr;
+}
+
 std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::string>& headers,
                                             const Json& body,
                                             const DispatchStatusCallback& onDispatchStatus,
-                                            const CommitIngressCallback& onCommitIngress) {
+                                            const CommitIngressCallback& onCommitIngress,
+                                            const AttributedCommitIngressCallback& onAttributedCommitIngress) {
   if (!body.is_object()) {
     return {400, jsonrpc_error(Json(nullptr), -32600, "Invalid JSON-RPC request object")};
   }
@@ -1314,15 +1378,28 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
     return {400, jsonrpc_error(rpcId, -32602, frameErr)};
   }
 
+  const OriginAttribution originAttr = resolve_origin_attribution(headers);
+  if (!originAttr.error.empty()) {
+    return {400, jsonrpc_error(rpcId, -32602, originAttr.error)};
+  }
+
   const std::string sessionId = json_string_or_fallback(
     msg, "contextId",
     json_string_or_fallback(ext.at("context"), "contextId", "default"));
+  const std::string auditSessionId = originAttr.foreignOrigin
+    ? ("foreign:" + originAttr.originInstance + ":" + sessionId)
+    : sessionId;
   const Json& extDispatch = ext.at("dispatch");
   const std::string dispatchId = json_string_or_fallback(extDispatch, "dispatchId", "");
   const std::string msgId = json_string_or_fallback(msg, "messageId", "");
-  const std::string preparer = json_string_or_fallback(
-    extDispatch, "preparer",
-    json_string_or_fallback(extDispatch, "instanceUuid", instanceUuid_));
+  std::string preparer = json_string_or_fallback(extDispatch, "preparer", "");
+  if (originAttr.foreignOrigin) {
+    if (preparer.empty() || preparer == instanceUuid_) {
+      preparer = originAttr.originInstance;
+    }
+  } else if (preparer.empty()) {
+    preparer = json_string_or_fallback(extDispatch, "instanceUuid", instanceUuid_);
+  }
   const std::string hook = json_string_or_fallback(ext, "hook", "steps/userMessage");
 
   std::optional<Json> commitValues;
@@ -1356,9 +1433,14 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
       {"lamport", static_cast<double>(seq)},
       {"step", static_cast<double>(seq)},
     };
-    const Json callerObj = params.at("caller").is_object()
+    Json callerObj = params.at("caller").is_object()
       ? params.at("caller")
       : Json(Json::Object{{"service", "a2a-caller"}});
+    if (originAttr.foreignOrigin) {
+      callerObj.object()["originInstance"] = originAttr.originInstance;
+      callerObj.object()["foreignOrigin"] = true;
+      if (!originAttr.agentSub.empty()) callerObj.object()["agentSub"] = originAttr.agentSub;
+    }
     Json evalPayload = Json::Object{
       {"request", Json::Object{
         {"requestId", reqId},
@@ -1373,7 +1455,7 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
     EvalResult res = evaluate_policy(policy_, hook, evalPayload, &clock, &replayCache_, unix_now_ms());
     ++ingressTotal_;
     decision = res.decision;
-    auditEntry = append_session_audit_locked(sessionId, hook, evalPayload, decision, clock);
+    auditEntry = append_session_audit_locked(auditSessionId, hook, evalPayload, decision, clock);
     disposition = decision.at("disposition").as_string();
     record_disposition_metric_locked(disposition);
 
@@ -1397,7 +1479,7 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
       };
       EvalResult cRes = evaluate_policy(policy_, "steps/memoryStore", commitPayload, &cClock, &replayCache_, unix_now_ms());
       commitDecision = cRes.decision;
-      auditEntry = append_session_audit_locked(sessionId, "steps/memoryStore", commitPayload, commitDecision, cClock);
+      auditEntry = append_session_audit_locked(auditSessionId, "steps/memoryStore", commitPayload, commitDecision, cClock);
       const std::string cDisp = commitDecision.at("disposition").as_string();
       record_disposition_metric_locked(cDisp);
       if (cDisp == "allow") {
@@ -1411,7 +1493,7 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
 
     if (disposition == "ask") {
       askId = "ask-" + std::to_string(seq);
-      Json askObj = Json::Object{
+      Json::Object askFields{
         {"askId", askId},
         {"dispatchId", effDispatchId},
         {"sessionId", sessionId},
@@ -1422,7 +1504,11 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
         {"preparer", preparer},
         {"status", "pending"},
       };
-      asks_[askId] = askObj;
+      if (originAttr.foreignOrigin) {
+        askFields["originInstance"] = originAttr.originInstance;
+        askFields["foreignOrigin"] = true;
+      }
+      asks_[askId] = Json(askFields);
       askOrder_.push_back(askId);
       while (askOrder_.size() > 256) {
         asks_.erase(askOrder_.front());
@@ -1434,7 +1520,7 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
     const std::string taskState = (disposition == "ask")
       ? "TASK_STATE_INPUT_REQUIRED"
       : (disposition == "deny" ? "TASK_STATE_FAILED" : "TASK_STATE_COMPLETED");
-    Json taskObj = Json::Object{
+    Json::Object taskFields{
       {"id", taskId},
       {"contextId", sessionId},
       {"status", Json::Object{{"state", taskState}}},
@@ -1452,11 +1538,43 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
         },
       }},
     };
-    tasks_[taskId] = taskObj;
+    if (originAttr.foreignOrigin) {
+      taskFields["originInstance"] = originAttr.originInstance;
+      taskFields["foreignOrigin"] = true;
+    }
+    tasks_[taskId] = Json(taskFields);
     taskOrder_.push_back(taskId);
     while (taskOrder_.size() > 256) {
       tasks_.erase(taskOrder_.front());
       taskOrder_.erase(taskOrder_.begin());
+    }
+
+    if (disposition != "deny" && ext.at("frame").is_object()) {
+      const Json& frameObj = ext.at("frame");
+      const std::string assetId = json_string_or_fallback(frameObj, "assetId", "");
+      const std::string contId = frameObj.at("continuation").is_object()
+        ? json_string_or_fallback(frameObj.at("continuation"), "continuationId", "")
+        : "";
+      const std::string frameKey = originAttr.foreignOrigin
+        ? ("foreign:" + originAttr.originInstance + ":" + assetId + ":" + contId)
+        : ("local:" + assetId + ":" + contId);
+      Json::Object frameRec{
+        {"ownerInstance", originAttr.foreignOrigin ? originAttr.originInstance : instanceUuid_},
+        {"foreignOrigin", originAttr.foreignOrigin},
+        {"taskId", taskId},
+        {"dispatchId", effDispatchId},
+        {"sessionId", sessionId},
+        {"frame", frameObj},
+      };
+      if (originAttr.foreignOrigin) {
+        frameRec["originInstance"] = originAttr.originInstance;
+      }
+      if (!inboundFrames_.count(frameKey)) inboundFrameOrder_.push_back(frameKey);
+      inboundFrames_[frameKey] = Json(frameRec);
+      while (inboundFrameOrder_.size() > 256) {
+        inboundFrames_.erase(inboundFrameOrder_.front());
+        inboundFrameOrder_.erase(inboundFrameOrder_.begin());
+      }
     }
   }
 
@@ -1472,16 +1590,22 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
       onDispatchStatus(dispatchId, "parked");
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    return {200, jsonrpc_ok(rpcId, Json::Object{
+    Json::Object askRes{
       {"task", tasks_.at(taskId)},
       {"askId", askId},
       {"decision", decision},
       {"audit", auditEntry},
-    })};
+    };
+    if (originAttr.foreignOrigin) {
+      askRes["originInstance"] = originAttr.originInstance;
+      askRes["foreignOrigin"] = true;
+    }
+    return {200, jsonrpc_ok(rpcId, Json(askRes))};
   }
 
-  if (committed && onCommitIngress && commitValues.has_value()) {
-    onCommitIngress(*commitValues, ext);
+  if (committed && commitValues.has_value()) {
+    if (onCommitIngress) onCommitIngress(*commitValues, ext);
+    if (onAttributedCommitIngress) onAttributedCommitIngress(*commitValues, ext, originAttr);
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1492,6 +1616,10 @@ std::pair<int, Json> A2AService::handle_rpc(const std::map<std::string, std::str
     {"committed", committed},
   };
   if (!commitDecision.is_null()) okRes["commitDecision"] = commitDecision;
+  if (originAttr.foreignOrigin) {
+    okRes["originInstance"] = originAttr.originInstance;
+    okRes["foreignOrigin"] = true;
+  }
   return {200, jsonrpc_ok(rpcId, Json(okRes))};
 }
 
