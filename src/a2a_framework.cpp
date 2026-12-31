@@ -240,8 +240,12 @@ Json make_deny_record(const std::string& hook,
 }
 
 std::string lower_ascii(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  for (char& ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c >= 'A' && c <= 'Z') {
+      ch = static_cast<char>(c + 32);
+    }
+  }
   return s;
 }
 
