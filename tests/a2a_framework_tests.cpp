@@ -309,6 +309,8 @@ void test_k2_service_routes_and_asks() {
     {"compact JWT in innocent string", Json::Object{{"dispatch", Json::Object{{"note", "prefix eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln suffix"}}}}},
     {"Bearer string in innocent field", Json::Object{{"dispatch", Json::Object{{"note", "Bearer leaked-value"}}}}},
     {"sig=jwt; in innocent field", Json::Object{{"dispatch", Json::Object{{"note", "sig=jwt; jwt=\"abc\""}}}}},
+    {"ASCII uppercase TOKEN", Json::Object{{"dispatch", Json::Object{{"TOKEN", "secret"}}}}},
+    {"ASCII uppercase SIG=JWT;", Json::Object{{"dispatch", Json::Object{{"note", "SIG=JWT; jwt=\"abc\""}}}}},
   };
   for (const auto& [label, extPayload] : vx2Cases) {
     const Json rpc = Json::Object{
@@ -327,6 +329,32 @@ void test_k2_service_routes_and_asks() {
     CHECK(st == 400 && b.at("error").is_object() &&
           b.at("error").at("message").as_string() == "token_in_extension_forbidden",
           ("V-X2 rejected 400 token_in_extension_forbidden: " + label).c_str());
+  }
+  // CI#1270: ASCII-only case folding — non-ASCII Kelvin sign (U+212A = E2 84 AA)
+  // and Turkish dotted-I (U+0130 = C4 B0) must NOT fold into forbidden ASCII keys/snippets.
+  const std::vector<std::pair<std::string, Json>> allowedNonAscii{
+    {"Kelvin sign toKen", Json::Object{{"dispatch", Json::Object{{"dispatchId", "d-vx2-u1"}, {"to\xE2\x84\xAA" "en", "not-a-credential"}}}}},
+    {"Kelvin sign Kty+d", Json::Object{{"dispatch", Json::Object{{"dispatchId", "d-vx2-u2"}, {"jwk", Json::Object{{"\xE2\x84\xAA" "ty", "OKP"}, {"d", "not-a-jwk"}}}}}}},
+    {"Turkish dotted-I key and string", Json::Object{{"dispatch", Json::Object{{"dispatchId", "d-vx2-u3"}, {"author\xC4\xB0" "zation", "s\xC4\xB0" "g=jwt; note"}}}}},
+  };
+  int nonAsciiIdx = 0;
+  for (const auto& [label, extPayload] : allowedNonAscii) {
+    ++nonAsciiIdx;
+    const Json rpc = Json::Object{
+      {"jsonrpc", "2.0"},
+      {"id", "rpc-vx2-u-" + std::to_string(nonAsciiIdx)},
+      {"method", "message/send"},
+      {"params", Json::Object{
+        {"message", Json::Object{
+          {"messageId", "m-vx2-u-" + std::to_string(nonAsciiIdx)},
+          {"contextId", "sess-vx2-u-" + std::to_string(nonAsciiIdx)},
+          {"metadata", Json::Object{{kExtensionUri, extPayload}}},
+        }},
+      }},
+    };
+    auto [st, b] = svc.handle_rpc(headers, rpc);
+    CHECK(st == 200 && b.at("result").is_object(),
+          ("V-X2 ASCII-only folding allows " + label).c_str());
   }
   // Public JWK (kty without d) and clean capabilityScope must pass
   const Json cleanRpc = Json::Object{
